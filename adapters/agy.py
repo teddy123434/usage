@@ -23,6 +23,7 @@ _MODEL_ALIASES = {
     "gemini-3-pro-high": "gemini-3-pro",
     "gemini-3-pro-low": "gemini-3-pro",
 }
+_AGY_SUFFIXES = frozenset({"n", "s", "trial", "tiered", "low", "medium", "high", "xhigh"})
 
 _PROJECT_NAME = "Antigravity"
 
@@ -52,10 +53,9 @@ def _to_usage_entry(entry: shared_agy_loader.AgyUsageEntry) -> UsageEntry:
         request_id="",
         model=_normalize_model(entry.model),
         input_tokens=entry.input_tokens,
-        # Match Codex's existing convention: only its reported output tokens
-        # are attributed to UsageEntry.output_tokens; separate reasoning data
-        # is not added here.
-        output_tokens=entry.output_tokens,
+        # Thinking tokens are billed at the output rate; Codex's reported
+        # output_tokens already includes reasoning tokens.
+        output_tokens=entry.output_tokens + entry.thinking_tokens,
         cache_creation_tokens=0,
         cache_read_tokens=entry.cache_read_tokens,
         cost_usd=None,
@@ -65,4 +65,10 @@ def _to_usage_entry(entry: shared_agy_loader.AgyUsageEntry) -> UsageEntry:
 
 
 def _normalize_model(model: str) -> str:
-    return _MODEL_ALIASES.get(model.lower(), model)
+    aliased = _MODEL_ALIASES.get(model.lower())
+    if aliased is not None:
+        return aliased
+    stem, sep, tail = model.rpartition("-")
+    if sep and stem and tail.lower() in _AGY_SUFFIXES:
+        return stem
+    return model

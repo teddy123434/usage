@@ -57,7 +57,7 @@ from panels.catalog import PANEL_SPECS
 from panels.dynamic_height import clamp_content_height, inject_content_height_script
 from panels.panel_scale import MIN_PANEL_SCALE, fit_panel_size, fit_scale
 from panels.payload import _load_panel_html, _state_payload, resolve_resource
-from quota import quota_snapshot
+from quota import model_registry, quota_snapshot
 from quota.burn_rate import BurnRateTracker
 from quota.notifications import NotificationEvent, QuotaNotifier
 from quota.usage_rate import UsageRateTracker
@@ -622,14 +622,22 @@ def build_tooltip(state: menubar_state.PopoverState, provider: TrayProvider = "c
         )
         return f"{name} {row.title}: {used}%"
 
-    lines = [
+    claude_line = (
         f"{line('Claude', state.claude_session)} · "
-        f"{line('Claude', state.claude_weekly).removeprefix('Claude ')}",
+        f"{line('Claude', state.claude_weekly).removeprefix('Claude ')}"
+    )
+    codex_line = (
         f"{line('Codex', state.codex_session)} · "
-        f"{line('Codex', state.codex_weekly).removeprefix('Codex ')}",
-    ]
+        f"{line('Codex', state.codex_weekly).removeprefix('Codex ')}"
+    )
     if not state.codex_session.title and state.codex_session.percent is None:
-        lines[1] = line("Codex", state.codex_weekly)
+        codex_line = line("Codex", state.codex_weekly)
+    # A hidden section drops its line, except the tray source: the icon shows that number.
+    lines = []
+    if not state.hide_claude or provider == "claude":
+        lines.append(claude_line)
+    if not state.hide_codex or provider == "codex":
+        lines.append(codex_line)
     if provider == "codex":
         lines.reverse()
     if not state.hide_agy:
@@ -1558,6 +1566,8 @@ class _WindowsTrayController:
                     )
                 if not self.mock:
                     quota_snapshot.write_snapshot()
+                    history = self._cached_history
+                    model_registry.update(entries=history.entries if history else None)
                 self._process_quota_notifications(self.latest_state)
                 started_at = time.monotonic() if debug_timing else 0.0
                 self._update_tray()
@@ -1760,6 +1770,8 @@ class _WindowsTrayController:
                         config.service_name,
                         exc_info=True,
                     )
+        if not self.mock:
+            service_status.write_snapshot(statuses)
         return tuple(statuses)
 
     async def _fetch(self) -> Any:
@@ -2511,10 +2523,12 @@ class _WindowsTrayController:
         self.refresh()
 
     def _install_hook(self) -> None:
-        from installer import session_hooks, setup_hook
+        from installer import session_hooks, setup_hook, statusline_settings
 
         if setup_hook.setup() == 0:
             session_hooks._migrate_bundled_python_commands_if_needed()
+            statusline_settings._sync_agy_statusline(True)
+            statusline_settings._sync_grok_statusline(True)
         self.refresh()
 
     def _analyze_usage(self, project_range: str) -> None:

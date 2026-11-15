@@ -113,6 +113,7 @@ def _write_fork_session(
     timestamp: str,
     replay_events: list[dict[str, Any]],
     own_events: list[tuple[str, dict[str, Any]]],
+    source: str | dict[str, Any] = "exec",
 ) -> None:
     lines = [
         {
@@ -123,6 +124,7 @@ def _write_fork_session(
                 "forked_from_id": parent_session_id,
                 "timestamp": timestamp,
                 "cwd": "/tmp/fork",
+                "source": source,
             },
         },
         {
@@ -132,6 +134,7 @@ def _write_fork_session(
                 "id": parent_session_id,
                 "timestamp": "2026-01-01T00:00:00+00:00",
                 "cwd": "/tmp/parent",
+                "source": "exec",
             },
         },
     ]
@@ -581,6 +584,141 @@ def test_load_entries_handles_duplicate_snapshots_across_multiple_forks(
         "fork-1",
     ]
     assert [entry.total_tokens for entry in entries] == [130, 60, 68, 69]
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_load_entries_counts_spawn_usage_without_replayed_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cold_start: bool
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    timestamp = "2026-11-10T00:00:00+00:00"
+    parent_path = sessions_dir / "parent.jsonl"
+    _write_session_with_usage_events(
+        parent_path,
+        session_id="parent",
+        events=[(timestamp, {"input_tokens": 2_000_000, "output_tokens": 10})],
+    )
+    _write_fork_session(
+        sessions_dir / "spawn.jsonl",
+        session_id="spawn",
+        parent_session_id="parent",
+        timestamp=timestamp,
+        source={"subagent": {"thread_spawn": {"parent_thread_id": "parent", "depth": 1}}},
+        replay_events=[],
+        own_events=[
+            (
+                timestamp,
+                {
+                    "input_tokens": total - 31,
+                    "cached_input_tokens": 1000,
+                    "output_tokens": 31,
+                    "total_tokens": total,
+                },
+            )
+            for total in (26731, 59927, 97631)
+        ],
+    )
+
+    entries = codex_loader.load_entries()
+    if cold_start:
+        codex_loader._flush_caches_to_disk(force=True)
+        codex_loader._jsonl_cache.clear()
+        codex_loader._file_info_cache.clear()
+        codex_loader._fork_replay_cache.clear()
+        monkeypatch.setattr(codex_loader, "_disk_cache_seeded", False)
+        entries = codex_loader.load_entries()
+
+    child_entries = [entry for entry in entries if entry.session_id == "spawn"]
+    assert [entry.total_tokens for entry in child_entries] == [26731, 33196, 37704]
+    assert sum(entry.total_tokens for entry in child_entries) == 97631
+
+    # A previously parsed child must also be excluded if its parent disappears.
+    parent_path.rename(tmp_path / "moved-parent.jsonl")
+    assert codex_loader.load_entries() == []
+
+
+def test_load_entries_excludes_spawn_replayed_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    timestamp = "2026-11-10T00:00:00+00:00"
+    parent_usage = [
+        {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 30},
+        {"input_tokens": 150, "cached_input_tokens": 30, "output_tokens": 40},
+    ]
+    _write_session_with_usage_events(
+        sessions_dir / "parent.jsonl",
+        session_id="parent",
+        events=[(timestamp, usage) for usage in parent_usage],
+    )
+    _write_fork_session(
+        sessions_dir / "spawn.jsonl",
+        session_id="spawn",
+        parent_session_id="parent",
+        timestamp=timestamp,
+        source={"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}},
+        replay_events=parent_usage,
+        own_events=[
+            (timestamp, {"input_tokens": 60, "cached_input_tokens": 10, "output_tokens": 8}),
+            (timestamp, {"input_tokens": 90, "cached_input_tokens": 20, "output_tokens": 12}),
+        ],
+    )
+
+    entries = codex_loader.load_entries()
+
+    assert [entry.total_tokens for entry in entries if entry.session_id == "spawn"] == [68, 34]
+
+
+def test_load_entries_skips_user_fork_without_matching_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    timestamp = "2026-11-10T00:00:00+00:00"
+    _write_session_with_usage_events(
+        sessions_dir / "parent.jsonl",
+        session_id="parent",
+        events=[(timestamp, {"input_tokens": 100, "output_tokens": 30})],
+    )
+    _write_fork_session(
+        sessions_dir / "fork.jsonl",
+        session_id="fork",
+        parent_session_id="parent",
+        timestamp=timestamp,
+        replay_events=[],
+        own_events=[(timestamp, {"input_tokens": 60, "output_tokens": 8})],
+    )
+
+    entries = codex_loader.load_entries()
+
+    assert [entry.session_id for entry in entries] == ["parent"]
+    fork_path = sessions_dir / "fork.jsonl"
+    assert codex_loader._fork_replay_boundary(
+        fork_path,
+        codex_loader._read_session_file_info(fork_path),
+        [sessions_dir / "parent.jsonl"],
+    ) == (None, None)
+
+
+def test_load_entries_skips_spawn_when_parent_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    timestamp = "2026-11-10T00:00:00+00:00"
+    _write_fork_session(
+        sessions_dir / "spawn.jsonl",
+        session_id="spawn",
+        parent_session_id="missing-parent",
+        timestamp=timestamp,
+        source={"subagent": {"thread_spawn": {"parent_thread_id": "missing-parent"}}},
+        replay_events=[],
+        own_events=[(timestamp, {"input_tokens": 26700, "output_tokens": 31})],
+    )
+
+    assert codex_loader.load_entries() == []
 
 
 def test_load_entries_skips_fork_jsonl_when_parent_replay_source_is_missing(
@@ -2403,6 +2541,520 @@ def test_load_rate_limits_uses_turn_context_model_when_state_db_missing(
     )
 
 
+def _write_rejected_session(path: Path, rejected_ts: str, mtime: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {
+            "timestamp": rejected_ts,
+            "type": "session_meta",
+            "payload": {"id": path.stem},
+        },
+        {
+            "timestamp": rejected_ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {"primary": None, "secondary": None},
+            },
+        },
+        {
+            "timestamp": rejected_ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "error": {
+                    "message": "You've hit your usage limit. Try again at 3:10 AM.",
+                    "codex_error_info": "usage_limit_exceeded",
+                },
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+
+
+def test_load_rate_limits_sets_only_seven_day_to_100_when_only_seven_day_resets_after_rejection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    monkeypatch.setattr(codex_loader, "_load_thread_models", lambda: {})
+    now = datetime.now(UTC)
+    valid_ts = (now - timedelta(hours=2)).isoformat()
+    rejected_ts = (now - timedelta(minutes=10)).isoformat()
+
+    _write_rate_limit_session(
+        sessions_dir / "valid.jsonl",
+        valid_ts,
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": 40.0, "resets_at": now.timestamp() - 1800},
+            "secondary": {"used_percent": 99.0, "resets_at": now.timestamp() + 86400},
+        },
+        now.timestamp() - 7200,
+    )
+    _write_rejected_session(sessions_dir / "rejected.jsonl", rejected_ts, now.timestamp())
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert result.five_hour_pct == 0.0
+    assert result.seven_day_pct == 100.0
+    assert result.updated_at == rejected_ts
+    assert result.limit_reached_at == rejected_ts
+
+
+@pytest.mark.parametrize(
+    ("five_pct", "seven_pct", "expected_five", "expected_seven"),
+    [
+        (40.0, 99.0, 40.0, 100.0),
+        (85.0, 30.0, 100.0, 30.0),
+        (50.0, 50.0, 50.0, 100.0),
+    ],
+)
+def test_load_rate_limits_sets_higher_pct_window_to_100_when_both_resets_after_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    five_pct: float,
+    seven_pct: float,
+    expected_five: float,
+    expected_seven: float,
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    monkeypatch.setattr(codex_loader, "_load_thread_models", lambda: {})
+    now = datetime.now(UTC)
+    valid_ts = (now - timedelta(hours=2)).isoformat()
+    rejected_ts = (now - timedelta(minutes=10)).isoformat()
+
+    _write_rate_limit_session(
+        sessions_dir / "valid.jsonl",
+        valid_ts,
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": five_pct, "resets_at": now.timestamp() + 3600},
+            "secondary": {"used_percent": seven_pct, "resets_at": now.timestamp() + 86400},
+        },
+        now.timestamp() - 7200,
+    )
+    _write_rejected_session(sessions_dir / "rejected.jsonl", rejected_ts, now.timestamp())
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert result.five_hour_pct == expected_five
+    assert result.seven_day_pct == expected_seven
+    assert result.updated_at == rejected_ts
+    assert result.limit_reached_at == rejected_ts
+
+
+def test_load_rate_limits_ignores_older_usage_limit_exceeded_rejection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    monkeypatch.setattr(codex_loader, "_load_thread_models", lambda: {})
+    now = datetime.now(UTC)
+    older_rejection_ts = (now - timedelta(hours=3)).isoformat()
+    valid_ts = (now - timedelta(minutes=5)).isoformat()
+
+    session_path = sessions_dir / "recovered.jsonl"
+    session_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {
+            "timestamp": older_rejection_ts,
+            "type": "session_meta",
+            "payload": {"id": "recovered-session"},
+        },
+        {
+            "timestamp": older_rejection_ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "error": {
+                    "message": "You've hit your usage limit.",
+                    "codex_error_info": "usage_limit_exceeded",
+                },
+            },
+        },
+        {
+            "timestamp": valid_ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "primary": {"used_percent": 15.0, "resets_at": now.timestamp() + 3600},
+                    "secondary": {"used_percent": 20.0, "resets_at": now.timestamp() + 86400},
+                },
+            },
+        },
+    ]
+    session_path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
+    os.utime(session_path, (now.timestamp(), now.timestamp()))
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert result.limit_reached_at == ""
+    assert result.five_hour_pct == 15.0
+    assert result.seven_day_pct == 20.0
+    assert result.updated_at == valid_ts
+
+
+def test_load_rate_limits_keeps_pct_and_updated_at_when_both_resets_before_rejection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions_dir)
+    monkeypatch.setattr(codex_loader, "_load_thread_models", lambda: {})
+    now = datetime.now(UTC)
+    valid_ts = (now - timedelta(hours=3)).isoformat()
+    rejected_ts = (now - timedelta(minutes=10)).isoformat()
+
+    _write_rate_limit_session(
+        sessions_dir / "valid.jsonl",
+        valid_ts,
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": 40.0, "resets_at": now.timestamp() - 3600},
+            "secondary": {"used_percent": 90.0, "resets_at": now.timestamp() - 1800},
+        },
+        now.timestamp() - 10800,
+    )
+    _write_rejected_session(sessions_dir / "rejected.jsonl", rejected_ts, now.timestamp())
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert result.five_hour_pct == 0.0
+    assert result.seven_day_pct == 0.0
+    assert result.updated_at == valid_ts
+    assert result.limit_reached_at == rejected_ts
+
+
+def test_with_limit_reached_at_candidate_selection_edge_cases() -> None:
+    now = datetime.now(UTC)
+    valid_ts = (now - timedelta(hours=2)).isoformat()
+    rejection_dt = now - timedelta(minutes=10)
+    rejection_ts = rejection_dt.timestamp()
+    rejection_str = rejection_dt.isoformat()
+
+    only_seven = codex_loader._with_limit_reached_at(
+        codex_loader.CodexRateLimits(
+            five_hour_pct=40.0,
+            five_hour_resets_at=rejection_ts - 60,
+            seven_day_pct=99.0,
+            seven_day_resets_at=rejection_ts + 3600,
+            updated_at=valid_ts,
+        ),
+        (rejection_dt, rejection_str),
+    )
+    assert only_seven is not None
+    assert only_seven.five_hour_pct == 40.0
+    assert only_seven.seven_day_pct == 100.0
+    assert only_seven.updated_at == rejection_str
+    assert only_seven.limit_reached_at == rejection_str
+
+    only_five = codex_loader._with_limit_reached_at(
+        codex_loader.CodexRateLimits(
+            five_hour_pct=40.0,
+            five_hour_resets_at=rejection_ts + 3600,
+            seven_day_pct=99.0,
+            seven_day_resets_at=rejection_ts - 60,
+            updated_at=valid_ts,
+        ),
+        (rejection_dt, rejection_str),
+    )
+    assert only_five is not None
+    assert only_five.five_hour_pct == 100.0
+    assert only_five.seven_day_pct == 99.0
+    assert only_five.updated_at == rejection_str
+    assert only_five.limit_reached_at == rejection_str
+
+    neither = codex_loader._with_limit_reached_at(
+        codex_loader.CodexRateLimits(
+            five_hour_pct=40.0,
+            five_hour_resets_at=rejection_ts - 120,
+            seven_day_pct=60.0,
+            seven_day_resets_at=rejection_ts - 60,
+            updated_at=valid_ts,
+        ),
+        (rejection_dt, rejection_str),
+    )
+    assert neither is not None
+    assert neither.five_hour_pct == 40.0
+    assert neither.seven_day_pct == 60.0
+    assert neither.updated_at == valid_ts
+    assert neither.limit_reached_at == rejection_str
+
+
+def _freeze_codex_time(monkeypatch: pytest.MonkeyPatch, current: datetime) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls.fromtimestamp(current.timestamp(), tz)
+
+    monkeypatch.setattr(codex_loader, "datetime", Clock)
+
+
+@pytest.mark.parametrize(
+    ("five_pct", "seven_pct", "before_five", "before_seven", "after_seven"),
+    [
+        (99.0, 20.0, 100.0, 20.0, 20.0),
+        (20.0, 99.0, 20.0, 100.0, 100.0),
+        (50.0, 50.0, 50.0, 100.0, 100.0),
+    ],
+)
+@pytest.mark.parametrize("swapped", [False, True])
+def test_load_rate_limits_selects_refused_window_before_clearing_expired_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    five_pct: float,
+    seven_pct: float,
+    before_five: float,
+    before_seven: float,
+    after_seven: float,
+    swapped: bool,
+) -> None:
+    snapshot = datetime(2026, 11, 14, 0, 8, tzinfo=UTC)
+    rejected = snapshot + timedelta(minutes=1)
+    five_reset = snapshot + timedelta(minutes=3)
+    seven_reset = snapshot + timedelta(days=3)
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions)
+    primary = {"used_percent": five_pct, "resets_at": five_reset.timestamp(), "window_minutes": 300}
+    secondary = {
+        "used_percent": seven_pct,
+        "resets_at": seven_reset.timestamp(),
+        "window_minutes": 10080,
+    }
+    _write_rate_limit_session(
+        sessions / "snapshot.jsonl",
+        snapshot.isoformat(),
+        {
+            "limit_id": "codex",
+            "primary": secondary if swapped else primary,
+            "secondary": primary if swapped else secondary,
+        },
+        snapshot.timestamp(),
+    )
+    _write_rejected_session(sessions / "refused.jsonl", rejected.isoformat(), rejected.timestamp())
+
+    _freeze_codex_time(monkeypatch, snapshot + timedelta(minutes=2))
+    before = codex_loader.load_rate_limits()
+    assert before is not None
+    assert (before.five_hour_pct, before.seven_day_pct) == (before_five, before_seven)
+    assert before.updated_at == rejected.isoformat()
+    assert before.limit_reached_at == rejected.isoformat()
+
+    _freeze_codex_time(monkeypatch, five_reset + timedelta(seconds=1))
+    after = codex_loader.load_rate_limits()
+    assert after is not None
+    assert (after.five_hour_pct, after.seven_day_pct) == (0.0, after_seven)
+    assert after.five_hour_resets_at is None
+    assert after.seven_day_resets_at == seven_reset.timestamp()
+    expected_updated = snapshot if five_pct > seven_pct else rejected
+    assert after.updated_at == expected_updated.isoformat()
+    assert after.limit_reached_at == rejected.isoformat()
+
+
+@pytest.mark.parametrize("merge_jsonl", [False, True])
+def test_load_rate_limits_keeps_sqlite_refused_window_after_reset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merge_jsonl: bool
+) -> None:
+    snapshot = datetime(2026, 11, 14, 0, 8, tzinfo=UTC)
+    rejected = snapshot + timedelta(minutes=1)
+    five_reset = snapshot + timedelta(minutes=3)
+    seven_reset = snapshot + timedelta(days=3)
+    sessions = tmp_path / "sessions"
+    logs_db = tmp_path / "logs.sqlite"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions)
+    monkeypatch.setattr(codex_loader, "LOGS_DB", logs_db)
+    body = "websocket event: " + json.dumps(
+        {
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {
+                    "used_percent": 99,
+                    "reset_at": five_reset.timestamp(),
+                    "window_minutes": 300,
+                },
+                "secondary": {
+                    "used_percent": 20,
+                    "reset_at": seven_reset.timestamp(),
+                    "window_minutes": 10080,
+                },
+            },
+        },
+        separators=(",", ":"),
+    )
+    _create_logs_db(
+        logs_db,
+        [(1, int(snapshot.timestamp()), body)],
+        target="codex_api::endpoint::responses_websocket",
+    )
+    if merge_jsonl:
+        older = snapshot - timedelta(minutes=1)
+        _write_rate_limit_session(
+            sessions / "weekly.jsonl",
+            older.isoformat(),
+            {
+                "limit_id": "codex",
+                "secondary": None,
+                "primary": {
+                    "used_percent": 20,
+                    "resets_at": seven_reset.timestamp(),
+                    "window_minutes": 10080,
+                },
+            },
+            older.timestamp(),
+        )
+    _write_rejected_session(sessions / "refused.jsonl", rejected.isoformat(), rejected.timestamp())
+    merge = Mock(wraps=codex_loader._merge_rate_limits)
+    monkeypatch.setattr(codex_loader, "_merge_rate_limits", merge)
+
+    _freeze_codex_time(monkeypatch, snapshot + timedelta(minutes=2))
+    before = codex_loader.load_rate_limits()
+    assert before is not None
+    assert (before.five_hour_pct, before.seven_day_pct) == (100.0, 20.0)
+    assert before.updated_at == rejected.isoformat()
+
+    _freeze_codex_time(monkeypatch, five_reset + timedelta(seconds=1))
+    after = codex_loader.load_rate_limits()
+    assert after is not None
+    assert after.five_hour_pct is None
+    assert after.five_hour_resets_at is None
+    assert after.seven_day_pct == 20.0
+    assert after.seven_day_resets_at == seven_reset.timestamp()
+    assert after.updated_at == snapshot.isoformat()
+    assert after.limit_reached_at == rejected.isoformat()
+    assert merge.call_count == (2 if merge_jsonl else 0)
+
+
+def test_load_rate_limits_finds_rejection_behind_newer_session_mtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = datetime(2026, 11, 14, 0, 8, tzinfo=UTC)
+    rejected = snapshot + timedelta(minutes=1)
+    current = snapshot + timedelta(minutes=2)
+    _freeze_codex_time(monkeypatch, current)
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions)
+    path = sessions / "snapshot.jsonl"
+    _write_rate_limit_session(
+        path,
+        snapshot.isoformat(),
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": 99, "resets_at": current.timestamp() + 60},
+            "secondary": {"used_percent": 20, "resets_at": current.timestamp() + 86400},
+        },
+        snapshot.timestamp(),
+    )
+    with path.open("a", encoding="utf-8") as file:
+        file.write(
+            "\n"
+            + json.dumps(
+                {
+                    "timestamp": current.isoformat(),
+                    "type": "event_msg",
+                    "payload": {"type": "task_started"},
+                }
+            )
+            + "\n"
+        )
+    os.utime(path, (current.timestamp(), current.timestamp()))
+    refused = sessions / "refused.jsonl"
+    _write_rejected_session(refused, rejected.isoformat(), rejected.timestamp())
+    # A later-scanned snapshot must not replace the first codex snapshot.
+    _write_rate_limit_session(
+        sessions / "other.jsonl",
+        rejected.isoformat(),
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": 5, "resets_at": current.timestamp() + 60},
+        },
+        snapshot.timestamp(),
+    )
+    extract = Mock(wraps=codex_loader._extract_rate_limits_and_rejection)
+    monkeypatch.setattr(codex_loader, "_extract_rate_limits_and_rejection", extract)
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert (result.five_hour_pct, result.seven_day_pct) == (100.0, 20.0)
+    assert result.updated_at == rejected.isoformat()
+    assert result.limit_reached_at == rejected.isoformat()
+    assert [call.args[0] for call in extract.call_args_list] == [
+        path,
+        refused,
+        sessions / "other.jsonl",
+    ]
+    assert all(call.kwargs["rejection_only"] for call in extract.call_args_list[1:])
+
+
+def test_load_rate_limits_stops_before_files_older_than_selected_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = datetime(2026, 11, 14, 0, 8, tzinfo=UTC)
+    _freeze_codex_time(monkeypatch, snapshot + timedelta(minutes=2))
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions)
+    selected = sessions / "snapshot.jsonl"
+    _write_rate_limit_session(
+        selected,
+        snapshot.isoformat(),
+        {"limit_id": "codex", **_rate_limits()},
+        snapshot.timestamp() + 120,
+    )
+    equal = sessions / "equal.jsonl"
+    _write_rejected_session(equal, snapshot.isoformat(), snapshot.timestamp())
+    for index in range(30):
+        older = snapshot - timedelta(seconds=index + 1)
+        _write_rejected_session(
+            sessions / f"old-{index}.jsonl", older.isoformat(), older.timestamp()
+        )
+    extract = Mock(wraps=codex_loader._extract_rate_limits_and_rejection)
+    monkeypatch.setattr(codex_loader, "_extract_rate_limits_and_rejection", extract)
+
+    result = codex_loader.load_rate_limits()
+
+    assert result is not None
+    assert (result.five_hour_pct, result.seven_day_pct) == (30.0, 60.0)
+    assert result.updated_at == snapshot.isoformat()
+    assert result.limit_reached_at == ""
+    assert [call.args[0] for call in extract.call_args_list] == [selected, equal]
+
+
+def test_load_rate_limits_stop_check_uses_candidate_mtimes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = datetime(2026, 11, 14, 0, 8, tzinfo=UTC)
+    rejected_at = snapshot + timedelta(minutes=1)
+    _freeze_codex_time(monkeypatch, snapshot + timedelta(minutes=2))
+    monkeypatch.setattr(codex_loader, "_load_sqlite_rate_limits", lambda: None)
+    monkeypatch.setattr(codex_loader, "_load_thread_models", lambda: {})
+    sessions = tmp_path / "sessions"
+    monkeypatch.setattr(codex_loader, "SESSIONS_DIR", sessions)
+    selected = sessions / "snapshot.jsonl"
+    _write_rate_limit_session(
+        selected, snapshot.isoformat(), {"limit_id": "codex", **_rate_limits()}, 0.0
+    )
+    rejected = sessions / "rejected.jsonl"
+    _write_rejected_session(rejected, rejected_at.isoformat(), 0.0)
+
+    result = codex_loader.load_rate_limits(
+        jsonl_candidates=(
+            (selected, snapshot.timestamp() + 120),
+            (rejected, rejected_at.timestamp()),
+        )
+    )
+
+    assert result is not None
+    assert result.limit_reached_at == rejected_at.isoformat()
+
+
 # ===== Disk cache tests =====
 
 
@@ -2463,6 +3115,7 @@ def test_disk_cache_seed_loads_on_cold_start(
                 "size": 1000,
                 "session_id": "test-session",
                 "forked_from_id": "",
+                "is_thread_spawn": False,
                 "confirmed_offset": 1000,
                 "confirmed_prefix_digest": "abcd",
                 "parse_state": {

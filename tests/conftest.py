@@ -86,9 +86,9 @@ def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     from analyzer import diagnosis_snapshot, history_persist, reporter, subscription, usage_snapshot
     from installer import claude_pane, session_hooks, setup_hook
     from loaders import cache_quarantine, history_loader
-    from quota import quota_snapshot
-    from usage_common import prefs, service_status
-    from usage_hooks import usage_session_resume
+    from quota import model_registry, quota_snapshot
+    from usage_common import prefs, pricing, service_status
+    from usage_hooks import usage_quota_aware, usage_session_resume
 
     state_dir = tmp_path / "user-state"
     monkeypatch.setattr(subscription, "CODEX_AUTH", state_dir / "codex" / "auth.json")
@@ -106,11 +106,22 @@ def _isolate_user_state_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     monkeypatch.setattr(reporter, "YEAR_CACHE_PATH", state_dir / "year_cache.json")
     monkeypatch.setattr(cache_quarantine, "QUARANTINE_DIR", state_dir / "quarantine")
     monkeypatch.setattr(quota_snapshot, "SNAPSHOT_PATH", state_dir / "quota_snapshot.json")
+    monkeypatch.setattr(model_registry, "REGISTRY_PATH", state_dir / "model_registry.json")
+    monkeypatch.setattr(
+        model_registry, "CODEX_MODELS_CACHE_PATH", state_dir / "codex" / "models_cache.json"
+    )
+    monkeypatch.setattr(service_status, "SNAPSHOT_PATH", state_dir / "service_status_snapshot.json")
+    monkeypatch.setattr(
+        usage_quota_aware, "SERVICE_SNAPSHOT", state_dir / "service_status_snapshot.json"
+    )
+    monkeypatch.setattr(usage_quota_aware, "MODEL_REGISTRY", state_dir / "model_registry.json")
     monkeypatch.setattr(
         session_hooks, "QUOTA_AWARE_HOOK_TARGET", state_dir / "usage-quota-aware.py"
     )
     monkeypatch.setattr(claude_pane, "INSTALL_DIR", state_dir / "claude-pane" / "usage-dash")
     monkeypatch.setattr(prefs, "PREFERENCES_FILE", state_dir / "usage-preferences.json")
+    monkeypatch.setattr(pricing, "CACHE_PATH", state_dir / "pricing_cache.json")
+    monkeypatch.setattr(pricing, "LEGACY_CACHE_PATH", state_dir / "legacy_pricing_cache.json")
     monkeypatch.setattr(
         usage_session_resume, "DIAGNOSIS_SNAPSHOT", state_dir / "usage-diagnosis.json"
     )
@@ -167,9 +178,13 @@ def _isolate_dispatch_ledger_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         monkeypatch.setattr(rate_limits, name, str(tmp_path / name))
     monkeypatch.setattr(grok_quota_probe, "GROK_LOG_PATH", tmp_path / "grok-unified.jsonl")
     monkeypatch.setattr(agy_loader, "AGY_SESSIONS_DIR", tmp_path / "agy-conversations")
+    monkeypatch.setattr(agy_loader, "AGY_CACHE_PATH", tmp_path / "agy_db_cache.json")
     monkeypatch.setattr(agy_quota_probe, "CACHE_PATH", tmp_path / "agy_quota_cache.json")
     monkeypatch.setattr(agy_quota_probe, "AUTH_EXPIRED_PATH", tmp_path / "agy_auth_expired")
+    monkeypatch.setattr(agy_quota_probe, "CLI_SIGNED_OUT_PATH", tmp_path / "agy_cli_signed_out")
     monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", tmp_path / "antigravity-oauth-token")
+    monkeypatch.setattr(agy_quota_probe, "_read_macos_credential", lambda: None)
+    monkeypatch.setattr(agy_quota_probe, "_read_windows_credential", lambda: None)
     monkeypatch.setattr(agy_quota_probe, "_probe_via_cli", lambda timeout: None)
 
 
@@ -263,3 +278,22 @@ def _isolate_muse_quota(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     monkeypatch.setattr(muse_quota_probe, "_last_attempt_session", None)
     monkeypatch.setattr(muse_quota_probe, "_probe_process", None)
     monkeypatch.setattr(muse_quota_probe, "_probe_shutdown", False)
+
+
+@pytest.fixture(autouse=True)
+def _offline_pricing_fetch(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No test may download the price table. A warm-up thread that outlives its
+    test would write the real ~/.usage/pricing_cache.json once the path patch is
+    undone, so the fetch is stubbed and a running warm-up is waited for first.
+    Tests of the fetch itself restore ``_REAL_FETCH_PRICING`` in test_pricing.py."""
+    import time
+
+    from usage_common import pricing
+
+    # Bound to the real clock now: tests may patch time.monotonic with a finite fake.
+    monotonic, sleep = time.monotonic, time.sleep
+    monkeypatch.setattr(pricing, "_fetch_pricing", lambda: None)
+    yield
+    deadline = monotonic() + 2.0
+    while pricing._pricing_warm_up_in_progress and monotonic() < deadline:
+        sleep(0.001)

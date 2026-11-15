@@ -28,7 +28,7 @@ from menubar import agy as menubar_agy
 from menubar import prefs as menubar_prefs
 from menubar import state as menubar_state
 from panels.payload import _state_payload
-from quota import quota_snapshot
+from quota import model_registry, quota_snapshot
 from quota.notifications import NotificationEvent
 from updates import checker as update_checker
 from usage_common import prefs, service_status
@@ -264,6 +264,24 @@ def test_draw_tray_icon_and_tooltip(monkeypatch: pytest.MonkeyPatch) -> None:
     assert wintray.build_tooltip(_state()).splitlines() == [
         "Claude Session: 25% · Weekly: 60%",
         "Codex Session: 25% · Weekly: 60%",
+    ]
+
+
+def test_build_tooltip_omits_hidden_sections_except_the_tray_source() -> None:
+    state = replace(_state(), hide_claude=True, hide_codex=True)
+
+    assert wintray.build_tooltip(state, "claude").splitlines() == [
+        "Claude Session: 25% · Weekly: 60%",
+    ]
+    assert wintray.build_tooltip(state, "codex").splitlines() == [
+        "Codex Session: 25% · Weekly: 60%",
+    ]
+    assert wintray.build_tooltip(replace(state, hide_codex=False), "claude").splitlines() == [
+        "Claude Session: 25% · Weekly: 60%",
+        "Codex Session: 25% · Weekly: 60%",
+    ]
+    assert wintray.build_tooltip(replace(state, hide_claude=False), "claude").splitlines() == [
+        "Claude Session: 25% · Weekly: 60%",
     ]
 
 
@@ -2194,6 +2212,29 @@ def test_refresh_writes_quota_snapshot_only_outside_mock_mode(
     assert len(writes) == expected_writes
 
 
+def test_refresh_feeds_cached_history_entries_to_model_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = wintray._WindowsTrayController(mock=False, interval=60)
+    entries: list[Any] = [object()]
+    calls: list[object] = []
+    monkeypatch.setattr(controller, "_ensure_windows_watcher", lambda: None)
+
+    def build_state(**_kwargs: object) -> menubar_state.PopoverState:
+        controller._cached_history = wintray._RefreshData(entries, None)
+        return _state()
+
+    monkeypatch.setattr(controller, "_build_state", build_state)
+    monkeypatch.setattr(controller, "_process_quota_notifications", lambda _state: None)
+    monkeypatch.setattr(controller, "_update_tray", lambda: None)
+    monkeypatch.setattr(quota_snapshot, "write_snapshot", lambda: None)
+    monkeypatch.setattr(model_registry, "update", lambda entries: calls.append(entries))
+
+    controller._refresh_worker()
+
+    assert calls == [entries]
+
+
 def test_refresh_requested_while_busy_runs_once_after_current_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4017,6 +4058,29 @@ def test_launch_at_login_failure_shows_message(monkeypatch: pytest.MonkeyPatch) 
     assert messages == [_t("zh-TW", "launch_at_login_failed", error="access denied")]
 
 
+@pytest.mark.parametrize("code", [0, 1])
+def test_install_hook_also_sets_up_agy_and_grok_status_lines(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    from installer import setup_hook, statusline_settings
+
+    calls: list[str] = []
+    monkeypatch.setattr(setup_hook, "setup", lambda: code)
+    monkeypatch.setattr(
+        session_hooks, "_migrate_bundled_python_commands_if_needed", lambda: calls.append("migrate")
+    )
+    monkeypatch.setattr(
+        statusline_settings, "_sync_agy_statusline", lambda enable: calls.append(f"agy:{enable}")
+    )
+    monkeypatch.setattr(
+        statusline_settings, "_sync_grok_statusline", lambda enable: calls.append(f"grok:{enable}")
+    )
+    controller = SimpleNamespace(refresh=lambda: calls.append("refresh"))
+    wintray._WindowsTrayController._install_hook(cast(Any, controller))
+    expected = ["migrate", "agy:True", "grok:True"] if code == 0 else []
+    assert calls == [*expected, "refresh"]
+
+
 @pytest.mark.parametrize("raises", [False, True])
 def test_statusline_toggle_failure_shows_message(
     monkeypatch: pytest.MonkeyPatch, raises: bool
@@ -4127,6 +4191,7 @@ def test_hidden_poll_interval_with_quota_countdown(
     monkeypatch.setattr(controller.stopping, "wait", wait)
     monkeypatch.setattr(controller, "refresh", refresh)
     monkeypatch.setattr(controller, "_clear_stale_update_cache", lambda: None)
+    monkeypatch.setattr(controller._auto_check_schedule, "try_begin", lambda _now: False)
     monkeypatch.setattr("wintray.app.time.time", lambda: 1000.0)
     controller._poll_loop()
 
@@ -4161,6 +4226,7 @@ def test_hidden_poll_refreshes_once_after_countdown_ends(
     monkeypatch.setattr(controller.stopping, "wait", wait)
     monkeypatch.setattr(controller, "refresh", refresh)
     monkeypatch.setattr(controller, "_clear_stale_update_cache", lambda: None)
+    monkeypatch.setattr(controller._auto_check_schedule, "try_begin", lambda _now: False)
     monkeypatch.setattr("wintray.app.time.time", lambda: 1000.0)
     controller._poll_loop()
 
@@ -4194,6 +4260,7 @@ def test_hidden_poll_refreshes_soon_after_countdown_starts(
     monkeypatch.setattr(controller.stopping, "wait", wait)
     monkeypatch.setattr(controller, "refresh", refresh)
     monkeypatch.setattr(controller, "_clear_stale_update_cache", lambda: None)
+    monkeypatch.setattr(controller._auto_check_schedule, "try_begin", lambda _now: False)
     monkeypatch.setattr("wintray.app.time.time", lambda: 1000.0)
     controller._poll_loop()
 

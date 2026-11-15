@@ -123,7 +123,9 @@ def test_render_fixture_contains_expected_status(monkeypatch: pytest.MonkeyPatch
     assert "Context:" in output
     assert "0%" in output
     assert "Gemini 3.6 Flash/Quick" in output
-    assert "\n" not in output
+    first, second = output.split("\n")
+    assert "project" in first and "60%" in first
+    assert "Context:" in second and "Gemini 3.6 Flash/Quick" in second
 
 
 @pytest.mark.parametrize(
@@ -636,3 +638,68 @@ def test_fresh_cache_does_not_mix_cli_weekly(monkeypatch: pytest.MonkeyPatch) ->
     parts = usage_statusline_agy._quota_parts(data, 4)
     assert len(parts) == 1
     assert "Weekly" not in parts[0][0]
+
+
+@pytest.mark.parametrize(
+    ("lang", "expected_five", "expected_weekly"),
+    [
+        ("zh-TW", "14:40(剩2h", "11/14 18:00(剩4d"),
+        ("en", "14:40(2h", "11/14 18:00(4d"),
+    ],
+)
+def test_render_shows_reset_clock_like_claude_statusline(
+    monkeypatch: pytest.MonkeyPatch, lang: str, expected_five: str, expected_weekly: str
+) -> None:
+    fixed_now = datetime(2026, 11, 10, 11, 56)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    monkeypatch.setattr(usage_statusline_agy, "datetime", _FixedDatetime)
+    monkeypatch.setenv("USAGE_LANG", lang)
+    data = _fixture_data()
+    data["terminal_width"] = 300
+    data["model"]["id"] = "Gemini 3.6 Flash"
+    data["quota"] = {
+        "gemini-5h": {"remaining_fraction": 0.6, "reset_in_seconds": 2 * 3600 + 44 * 60},
+        "gemini-weekly": {
+            "remaining_fraction": 0.7,
+            "reset_in_seconds": 4 * 86400 + 6 * 3600 + 4 * 60,
+        },
+    }
+
+    output = re.sub(r"\x1b\[[0-9;]*m", "", usage_statusline_agy.render(data))
+
+    assert expected_five in output
+    assert expected_weekly in output
+
+
+@pytest.mark.parametrize("age", [60, 7200])
+def test_carried_weekly_cache_age_gate_keeps_five_hour(age: int) -> None:
+    now = datetime.now(UTC)
+    _write_usage_cache(timedelta(minutes=1))
+    path = Path(usage_statusline_agy.USAGE_AGY_CACHE)
+    cache = json.loads(path.read_text())
+    cache["groups"][0]["weekly_fetched_at"] = (now - timedelta(seconds=age)).isoformat()
+    path.write_text(json.dumps(cache))
+    quota = usage_statusline_agy._usage_cached_quota(now)
+    assert "gemini-5h" in quota
+    assert ("gemini-weekly" in quota) == (age == 60)
+
+
+@pytest.mark.parametrize("effort", ["xhigh", None])
+def test_render_labels_xhigh_effort(monkeypatch: pytest.MonkeyPatch, effort: str | None) -> None:
+    monkeypatch.setenv("USAGE_LANG", "en")
+    data = _fixture_data()
+    data["model"]["display_name"] = "Gemini 4 Hydrogen (XHigh)"
+    if effort is None:
+        data["model"].pop("effort")
+    else:
+        data["model"]["effort"] = effort
+
+    output = usage_statusline_agy.render(data)
+
+    assert "Gemini 4 Hydrogen/Extended" in output
+    assert "(XHigh)" not in output

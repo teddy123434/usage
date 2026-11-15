@@ -15,12 +15,15 @@ the internal ``retrieveUserQuotaSummary`` endpoint for the quota summary.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import platform
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from base64 import b64decode
@@ -41,7 +44,10 @@ from usage_common.subprocess_utils import hidden_console_kwargs
 
 CACHE_PATH = Path(os.path.expanduser("~/.usage/agy_quota_cache.json"))
 AUTH_EXPIRED_PATH = CACHE_PATH.parent / "agy_auth_expired"
+CLI_SIGNED_OUT_PATH = CACHE_PATH.parent / "agy_cli_signed_out"
+CLI_SIGNED_OUT_RECHECK_SECONDS = 6 * 3600
 _CLI_LOG_PATH = CACHE_PATH.parent / "agy_usage_cli.log"
+BACKGROUND_AGY_LOCK = threading.Lock()
 
 
 def auth_expired() -> bool:
@@ -52,6 +58,77 @@ def _mark_auth_expired() -> None:
     with suppress(OSError):
         AUTH_EXPIRED_PATH.parent.mkdir(parents=True, exist_ok=True)
         AUTH_EXPIRED_PATH.touch()
+
+
+def mark_cli_signed_out(before: str | None) -> None:
+    after = _credential_fingerprint()
+    if after != before:
+        return
+    temporary: str | None = None
+    try:
+        CLI_SIGNED_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=CLI_SIGNED_OUT_PATH.parent,
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = handle.name
+            handle.write(json.dumps({"fingerprint": after, "marked_at": time.time()}))
+        os.replace(temporary, CLI_SIGNED_OUT_PATH)
+        temporary = None
+    except OSError:
+        return
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            with suppress(OSError):
+                os.unlink(temporary)
+
+
+def _clear_stale_cli_signed_out() -> None:
+    """Clear the signed-out marker once fallback quota proves the credential works."""
+    if not CLI_SIGNED_OUT_PATH.exists():
+        return
+    try:
+        marker = json.loads(CLI_SIGNED_OUT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return
+    marked_at = marker.get("marked_at") if isinstance(marker, dict) else None
+    if (
+        isinstance(marked_at, bool)
+        or not isinstance(marked_at, (int, float))
+        or not math.isfinite(float(marked_at))
+    ):
+        return
+    if time.time() - float(marked_at) >= CLI_SIGNED_OUT_RECHECK_SECONDS:
+        with suppress(OSError):
+            CLI_SIGNED_OUT_PATH.unlink(missing_ok=True)
+
+
+def agy_cli_signed_in(timeout: float) -> bool:
+    """Open the gate for a readable credential; bypass cooldown only for a known change."""
+    global _cli_retry_after_monotonic
+    if not CLI_SIGNED_OUT_PATH.exists():
+        return True
+    try:
+        marker = json.loads(CLI_SIGNED_OUT_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # Windows refuses the read while the marker is being replaced; keep the gate shut.
+        return False
+    except (ValueError, UnicodeError):
+        marker = {}
+    stored = marker.get("fingerprint") if isinstance(marker, dict) else None
+    current = _credential_fingerprint()
+    if current is None or current == stored:
+        return False
+    with suppress(OSError):
+        CLI_SIGNED_OUT_PATH.unlink(missing_ok=True)
+    if isinstance(stored, str):
+        _cli_retry_after_monotonic = 0.0
+    return True
 
 
 # Legacy OAuth token written by older Antigravity CLI versions. Read-only: we
@@ -87,6 +164,8 @@ _cli_retry_after_monotonic = 0.0
 # When each group last appeared in a real API response; in memory only, reset on restart.
 _group_seen_at: dict[str, datetime] = {}
 _MISSING_GROUP_GRACE_MINUTES = 30
+# CLI and fetchAvailableModels reset estimates can differ by ~9 minutes.
+_WEEKLY_RESET_MATCH_TOLERANCE_SECONDS = 10 * 60
 # Models omit the period; keep known weekly resets weekly near expiry.
 # In memory only: after restart, unseen resets use the time heuristic again.
 _weekly_reset_times: set[str] = set()
@@ -121,6 +200,8 @@ class AgyQuotaGroup:
     models: list[str]
     weekly: AgyQuotaWindow | None
     five_hour: AgyQuotaWindow | None
+    weekly_fetched_at: str | None = None
+    weekly_resets_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +237,7 @@ def probe_quota(timeout_seconds: float = 15) -> AgyQuotaResult | None:
     if result is not None:
         with suppress(OSError):
             AUTH_EXPIRED_PATH.unlink(missing_ok=True)
+        _clear_stale_cli_signed_out()
     return result
 
 
@@ -169,19 +251,40 @@ def _probe_via_cli(timeout: float) -> AgyQuotaResult | None:
     agy = find_agy()
     if agy is None:
         return None
-    if time.monotonic() < _cli_retry_after_monotonic:
+    if not BACKGROUND_AGY_LOCK.acquire(blocking=False):
         return None
-    # Offline (e.g. just after a sleep wake) the CLI would open a browser sign-in page.
-    if not google_auth_reachable():
-        return None
-    result = _run_usage_command(agy, timeout)
-    _cli_retry_after_monotonic = (
-        0.0 if result is not None else time.monotonic() + _CLI_FAILURE_COOLDOWN_SECONDS
-    )
-    return result
+    try:
+        if not agy_cli_signed_in(timeout) or time.monotonic() < _cli_retry_after_monotonic:
+            return None
+        # Offline, the CLI would open a browser sign-in page.
+        if not google_auth_reachable():
+            return None
+        before = _credential_fingerprint()
+        log_offset = 0
+        with suppress(OSError):
+            log_offset = _CLI_LOG_PATH.stat().st_size
+        result = _run_usage_command(agy, timeout, before)
+        if result is None:
+            with suppress(OSError):
+                with _CLI_LOG_PATH.open("rb") as log:
+                    size = log.seek(0, os.SEEK_END)
+                    start = log_offset if size >= log_offset else 0
+                    log.seek(max(start, size - 65536))
+                    tail = log.read()
+                if (
+                    b"Print mode: not authenticated" in tail
+                    or b"triggering interactive OAuth" in tail
+                ):
+                    mark_cli_signed_out(before)
+        _cli_retry_after_monotonic = (
+            0.0 if result is not None else time.monotonic() + _CLI_FAILURE_COOLDOWN_SECONDS
+        )
+        return result
+    finally:
+        BACKGROUND_AGY_LOCK.release()
 
 
-def _run_usage_command(agy: str, timeout: float) -> AgyQuotaResult | None:
+def _run_usage_command(agy: str, timeout: float, before: str | None) -> AgyQuotaResult | None:
     command = [agy, "-p", "/usage", "--output-format", "json", "--log-file", str(_CLI_LOG_PATH)]
     try:
         completed = subprocess.run(
@@ -193,7 +296,18 @@ def _run_usage_command(agy: str, timeout: float) -> AgyQuotaResult | None:
             env=cli_env(agy),
             **hidden_console_kwargs(),
         )
+    except subprocess.TimeoutExpired as exc:
+        if "Authentication required" in str(exc.stdout) or "Authentication required" in str(
+            exc.stderr
+        ):
+            mark_cli_signed_out(before)
+        return None
     except (OSError, subprocess.SubprocessError):
+        return None
+    if "Authentication required" in str(completed.stdout) or "Authentication required" in str(
+        getattr(completed, "stderr", "")
+    ):
+        mark_cli_signed_out(before)
         return None
     if completed.returncode != 0:
         return None
@@ -226,9 +340,84 @@ def load_quota(max_age_minutes: float = 5) -> AgyQuotaResult | None:
     probed = probe_quota()
     if probed is None:
         return cached
+    probed = _carry_missing_weekly(probed, cached)
     probed = _carry_missing_groups(probed, cached)
     _write_cache(probed)
     return probed
+
+
+def _matches_cached_weekly_reset(
+    five_hour: AgyQuotaWindow | None,
+    probed_at: datetime,
+    cached_resets_at: datetime | None,
+) -> bool:
+    if (
+        five_hour is None
+        or five_hour.resets_in_minutes is None
+        or five_hour.remaining_percent >= 100.0
+        or cached_resets_at is None
+    ):
+        return False
+    if cached_resets_at <= probed_at and five_hour.resets_in_minutes <= 0:
+        return False
+    five_hour_resets_at = probed_at + timedelta(minutes=five_hour.resets_in_minutes)
+    return (
+        abs((five_hour_resets_at - cached_resets_at).total_seconds())
+        <= _WEEKLY_RESET_MATCH_TOLERANCE_SECONDS
+    )
+
+
+def _carry_missing_weekly(probed: AgyQuotaResult, cached: AgyQuotaResult | None) -> AgyQuotaResult:
+    """Retain a missing weekly window until its cached reset, without refreshing its age."""
+    if cached is None:
+        return probed
+    cached_at = _parse_timestamp(cached.fetched_at)
+    probed_at = _parse_timestamp(probed.fetched_at)
+    if cached_at is None or probed_at is None:
+        return probed
+    previous = {group.name: group for group in cached.groups}
+    groups = []
+    for group in probed.groups:
+        old = previous.get(group.name)
+        window = old.weekly if old is not None else None
+        if (
+            group.weekly is None
+            and old is not None
+            and window is not None
+            and window.resets_in_minutes is not None
+        ):
+            resets_at = (
+                _parse_timestamp(old.weekly_resets_at)
+                if old.weekly_resets_at is not None
+                else cached_at + timedelta(minutes=window.resets_in_minutes)
+            )
+            if _matches_cached_weekly_reset(group.five_hour, probed_at, resets_at):
+                group = replace(
+                    group,
+                    weekly=group.five_hour,
+                    five_hour=None,
+                    weekly_fetched_at=None,
+                    weekly_resets_at=None,
+                )
+            elif resets_at is not None and resets_at > probed_at:
+                minutes = max(0, math.ceil((resets_at - probed_at).total_seconds() / 60))
+                group = replace(
+                    group,
+                    weekly=replace(
+                        window, resets_in_minutes=minutes, resets_in=_format_resets_in(minutes)
+                    ),
+                    weekly_fetched_at=old.weekly_fetched_at or cached.fetched_at,
+                    weekly_resets_at=resets_at.isoformat(),
+                )
+        groups.append(group)
+    return replace(probed, groups=groups)
+
+
+def _age_window(window: AgyQuotaWindow | None, elapsed: int) -> AgyQuotaWindow | None:
+    if window is None or window.resets_in_minutes is None or elapsed == 0:
+        return window
+    minutes = max(0, window.resets_in_minutes - elapsed)
+    return replace(window, resets_in_minutes=minutes, resets_in=_format_resets_in(minutes))
 
 
 def _carry_missing_groups(probed: AgyQuotaResult, cached: AgyQuotaResult | None) -> AgyQuotaResult:
@@ -261,19 +450,32 @@ def _carry_missing_groups(probed: AgyQuotaResult, cached: AgyQuotaResult | None)
         else 0
     )
 
-    def age_window(window: AgyQuotaWindow | None) -> AgyQuotaWindow | None:
-        if window is None or window.resets_in_minutes is None or elapsed == 0:
-            return window
-        minutes = max(0, window.resets_in_minutes - elapsed)
-        return replace(window, resets_in_minutes=minutes, resets_in=_format_resets_in(minutes))
-
     missing = [
-        replace(group, weekly=age_window(group.weekly), five_hour=age_window(group.five_hour))
+        replace(
+            group,
+            weekly=_age_window(group.weekly, elapsed),
+            five_hour=_age_window(group.five_hour, elapsed),
+        )
         for group in missing
     ]
     order = {group.name: index for index, group in enumerate(cached.groups)}
     groups = sorted([*probed.groups, *missing], key=lambda group: order.get(group.name, 0))
     return AgyQuotaResult(groups=groups, fetched_at=probed.fetched_at)
+
+
+def _credential_fingerprint() -> str | None:
+    """Hash only the stored credential, without resolving or refreshing a token."""
+    token_data: object = None
+    if sys.platform == "darwin":
+        token_data = _read_macos_credential()
+    if not _has_usable_token(token_data):
+        token_data = _read_token_file()
+    if not _has_usable_token(token_data) and sys.platform == "win32":
+        token_data = _read_windows_credential()
+    token = token_data.get("token") if isinstance(token_data, dict) else None
+    if not isinstance(token, dict):
+        return None
+    return hashlib.sha256(json.dumps(token, sort_keys=True).encode()).hexdigest()
 
 
 def _resolve_access_token(timeout: float) -> str | None:
@@ -845,7 +1047,31 @@ def _read_cache() -> AgyQuotaResult | None:
         return None
     except OSError:
         return None
-    return _result_from_payload(payload)
+    result = _result_from_payload(payload)
+    if result is None:
+        return None
+    fetched_at = _parse_timestamp(result.fetched_at)
+    assert fetched_at is not None
+    now = datetime.now(UTC)
+
+    def weekly_expired(group: AgyQuotaGroup) -> bool:
+        if group.weekly_resets_at is not None:
+            resets_at = _parse_timestamp(group.weekly_resets_at)
+            if resets_at is not None:
+                return resets_at <= now
+        return (
+            group.weekly is not None
+            and group.weekly.resets_in_minutes is not None
+            and fetched_at + timedelta(minutes=group.weekly.resets_in_minutes) <= now
+        )
+
+    groups = [
+        replace(group, weekly=None, weekly_fetched_at=None, weekly_resets_at=None)
+        if group.weekly_fetched_at is not None and weekly_expired(group)
+        else group
+        for group in result.groups
+    ]
+    return replace(result, groups=groups)
 
 
 def _write_cache(result: AgyQuotaResult) -> None:
@@ -874,6 +1100,12 @@ def _result_to_payload(result: AgyQuotaResult) -> dict[str, object]:
                 "models": group.models,
                 "weekly": _window_to_payload(group.weekly),
                 "five_hour": _window_to_payload(group.five_hour),
+                **(
+                    {"weekly_fetched_at": group.weekly_fetched_at}
+                    if group.weekly_fetched_at
+                    else {}
+                ),
+                **({"weekly_resets_at": group.weekly_resets_at} if group.weekly_resets_at else {}),
             }
             for group in result.groups
         ],
@@ -917,6 +1149,8 @@ def _group_from_payload(payload: object) -> AgyQuotaGroup | None:
     models = payload.get("models")
     weekly = _window_from_payload(payload.get("weekly"))
     five_hour = _window_from_payload(payload.get("five_hour"))
+    weekly_fetched_at = payload.get("weekly_fetched_at")
+    weekly_resets_at = payload.get("weekly_resets_at")
     if (
         not isinstance(name, str)
         or not name
@@ -926,9 +1160,29 @@ def _group_from_payload(payload: object) -> AgyQuotaGroup | None:
         or "five_hour" not in payload
         or (payload["weekly"] is not None and weekly is None)
         or (payload["five_hour"] is not None and five_hour is None)
+        or (
+            weekly_fetched_at is not None
+            and (
+                not isinstance(weekly_fetched_at, str)
+                or _parse_timestamp(weekly_fetched_at) is None
+            )
+        )
+        or (
+            weekly_resets_at is not None
+            and (
+                not isinstance(weekly_resets_at, str) or _parse_timestamp(weekly_resets_at) is None
+            )
+        )
     ):
         return None
-    return AgyQuotaGroup(name=name, models=models, weekly=weekly, five_hour=five_hour)
+    return AgyQuotaGroup(
+        name=name,
+        models=models,
+        weekly=weekly,
+        five_hour=five_hour,
+        weekly_fetched_at=weekly_fetched_at,
+        weekly_resets_at=weekly_resets_at,
+    )
 
 
 def _window_from_payload(payload: object) -> AgyQuotaWindow | None:

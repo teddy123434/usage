@@ -7,6 +7,75 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **The Windows tray tooltip no longer lists a tool you hid under Hide Sections.** Claude and Codex were always listed, even when hidden, and their lines could push the last tools past Windows' 127-character tooltip limit. A hidden tool's line is now left out; the tool chosen as Tray Display Source stays, because the icon shows its number.
+
+## [0.34.21] - 2026-11-14
+
+### Fixed
+- **The Codex card shows 100% used once Codex refuses a request for hitting its limit.** Current Codex CLI no longer logs quota after a refused run, so the card kept the last reading, such as 99% from hours earlier, with an "about N hours ago" warning. A refusal newer than that reading now marks the refused window as 100% used, keeps its reset time, and counts the data's age from the refusal. Once that window resets, the card goes back to the normal reading instead of moving the 100% to the other window. A refusal in another session is found even when a different session was modified more recently.
+- **The Set Up Status Line button now also sets up the Antigravity and Grok status lines.** The button only set up Claude Code; the Antigravity and Grok CLI status lines were added on the next app launch or by turning the status line switch off and on. They are now set up right away when those CLIs are installed, on macOS and Windows.
+
+## [0.34.20] - 2026-11-14
+
+### Fixed
+- **New Antigravity models are now noticed by quota-aware mode.** usage recorded Antigravity only by quota group, and those groups list broad families such as Gemini Flash and Gemini Pro, so a new model added to an existing group, like Gemini 4 Hydrogen, was never announced. Models from your Antigravity conversations are now recorded too, with effort and tier suffixes removed so each model is announced once. Antigravity models you have already used are recorded as known, so updating does not announce them as new.
+- **A stale-data warning no longer pushes the Settings button out of the panel.** When Claude and Codex are hidden, the Settings button moves to the Antigravity, Grok, or Muse card, and that card's "about N minutes ago" warning pushed it past the card's edge. On the card that holds the button, the warning now shows only its icons and the age moves into the ⓘ tooltip; the Antigravity title shortens if needed. The tooltip now starts with the age on every card. Reported in #341.
+
+## [0.34.19] - 2026-11-14
+
+### Fixed
+- **New models from Claude Code and other tools are now noticed on Windows too.** The Windows tray left out the models found in your usage logs when it recorded seen models, so quota-aware mode on Windows only announced new Codex models and Antigravity quota groups. Models you have already used are recorded as known, so updating does not announce them as new.
+
+## [0.34.18] - 2026-11-14
+
+### Added
+- **Quota-aware mode tells Claude once per conversation when new models or Antigravity quota groups appear.** When a new model or Antigravity quota group shows up in the last seven days, Claude hears about it once per conversation along with whether usage's price table knows it yet. New Codex models are picked up from Codex's own model list; models from other tools appear after you use them once.
+
+### Fixed
+- **The Antigravity CLI recovers automatically after a temporary sign-out error.** When a background CLI check fails once with an authentication error and locks the gate, if the fallback quota check still succeeds with the same credential after six hours, usage clears the marker and resumes using the CLI.
+- **The Antigravity window keeper also stops launching sign-in pages after a timed-out ping.** When the auto-start ping times out while waiting on an authentication prompt, usage now records the CLI as signed out just like the quota check does.
+- **The Antigravity sign-out marker is now written atomically.** Concurrent reads by the window keeper can no longer see a half-written file and accidentally reopen the CLI gate.
+- **A Gemini weekly quota close to its reset is no longer mistaken for the 5-hour quota.** After a CLI check has recorded the weekly reset time, a fallback check whose reset estimate lands within ten minutes of that weekly reset now updates the weekly row instead of duplicating the number into the 5-hour row.
+- **Earlier Antigravity days in the year view update to the corrected numbers.** The saved daily history used to replace a day only when the recalculated total was at least as large, so days recorded before the Antigravity token and pricing fixes stayed stuck at the old inflated totals. After updating, those earlier days switch to the corrected numbers as long as all of that day's conversation logs and sessions are still on disk; days with missing history keep their saved totals.
+- **Antigravity thinking tokens are included in report totals and cost.** After output and thinking tokens were separated, Antigravity thinking tokens were left out of the report's output count and cost calculation. Thinking tokens are now billed at the output rate, matching Codex. Antigravity cost in the report will be noticeably higher: that is the share that was missing before, not a price change.
+- **Failed price table downloads wait 10 minutes before retrying.** When offline or behind a blocked network with an expired or missing price cache, each cost calculation started a new download attempt. usage now waits 10 minutes after a failed download before trying again.
+- **Replaced price tables are no longer kept in memory.** When the price table was refreshed repeatedly in a long-running menu bar session, earlier tables stayed cached in memory. usage now clears old lookup entries whenever a new price table takes effect.
+- **Muse Wonder and Muse Ember are priced in the HTML report.** The offline price table only knew Muse Spark, so tokens from `muse-wonder-1.0` and `muse-ember-1.0` sessions were listed as unpriced whenever the downloaded table had no Meta entries. Both now carry Meta's published standard-mode prices; Ember's long-context tier (over 200K input tokens per request) is not told apart because session logs do not record it.
+- **Quota-aware mode keeps working across multiple conversations on the same Claude Code account.** When another conversation on the same account updates the status file last, existing conversations still receive Claude Code quota warnings and new conversations get their starting overview without waiting. After a `/login` switch in one conversation, idle conversations that switch later no longer mistake the already-updated numbers for the old account's limits.
+- **Quota-aware mode handles non-ASCII text on Windows, cleans up failed state writes, and stops adding unrelated Antigravity group notes.** It now reads stdin and writes stdout as UTF-8 instead of the system code page so CJK text no longer silences it or desynchronizes saved state from output, and removes its temporary file if saving state fails. The "Other agy model groups still have quota" line now appears only on turns that actually report an Antigravity model group crossing a threshold.
+- **Antigravity usage is priced again in the HTML report.** The model IDs that Antigravity now records (such as `gemini-4-argon-s`, `gemini-3.8-flash-n` and `claude-sonnet-5-5-medium`) matched no entry in the price table, so all Antigravity tokens were listed as unpriced. usage now drops Antigravity's own suffixes (`-n`, `-s`, `-trial`, `-tiered`, `-low`, `-medium`, `-high`, `-xhigh`) and also looks up `gemini/`-prefixed prices. Gemini 4 Hydrogen is priced too.
+- **The Antigravity status line names the `xhigh` effort level.** Gemini 4 Hydrogen at `xhigh` used to show the raw English name. It now shows a localized label like the other levels, such as `Extended` in English.
+- **Antigravity token counts are read from the right fields.** usage added Antigravity's internal model ID (about 1,300–1,500) to the input tokens of every response, so Antigravity input was overcounted. It also swapped output and thinking tokens. Input now comes only from the input field, thinking and output are no longer swapped, and responses that carry nothing but the model ID are no longer counted. Cached Antigravity results are rebuilt once after updating.
+
+## [0.34.17] - 2026-11-12
+
+### Added
+- **Quota-aware mode now tells Claude when Claude Code or Codex has an official service incident.** When Claude Code / Claude API or Codex API is degraded or down, Claude gets one line saying so. For Codex it also says not to keep retrying a failed dispatch or debugging the task brief, and to switch agents or tell you instead. Claude hears it once per conversation, again if the status changes, and once more when the service recovers. The app writes these statuses to `~/.usage/service_status_snapshot.json`; statuses older than 15 minutes are ignored.
+- **Quota-aware mode tells Claude once when a quota it warned about resets.** The next prompt clears the earlier notice, including when a new quota window starts early, and includes current usage when known. Only quotas warned about in that conversation trigger a reset notice. Records for other conversations stay for up to seven days after reset so resumed conversations can hear it too.
+- **Quota-aware mode gives Claude a short quota overview at the start of each conversation.** It shows each tool’s known usage and reset time once, skips stale data, and waits for usable data if none is available yet. The same switch controls the overview and existing notices.
+- **Quota-aware mode tells Claude once when you switch Claude Code accounts with `/login`.** Earlier Claude Code quota notices no longer apply, and old account readings stay suppressed until the status file updates after your next reply. Other tools and conversations keep their own records.
+
+### Changed
+- **Quota-aware mode now tells Claude the reset clock time and the current time.** Each reminder used to give only the time left, such as `resets in 2h 10m`. It now adds the local clock time, such as `(at 02:40 local time)`, and a `Current local time` line, so Claude can tell you when a quota resets instead of only how long it takes. A reset on another day also shows the weekday.
+
+### Fixed
+- **usage no longer opens Google sign-in pages in the background when the Antigravity CLI is signed out.** When a background `agy` run reports it is not signed in, usage stops starting `agy` in the background until the sign-in works again, and runs at most one background `agy` at a time. After you sign in again, the next refresh reads the quota right away instead of waiting 30 minutes.
+- **The Antigravity weekly quota no longer disappears after one failed read.** The card keeps the last weekly reading, marked as old data, until its reset time. The status line and quota-aware notices also treat the kept weekly reading as old data.
+
+## [0.34.16] - 2026-11-10
+
+### Added
+- **The Antigravity status line shows when each quota resets.** Next to the 5-hour and weekly percentages it now prints the reset clock time and the time left, for example `18:37(2h30m left)`, in the same format as the Claude Code status line.
+
+### Changed
+- **The Antigravity status line now uses two lines, like the Claude Code one.** Project and quota windows stay on the first line, and the model and context window move to the second, so the reset times still fit in an 80-column terminal instead of being dropped first.
+- **Terse mode keeps replies readable while it shortens them.** Its instructions now set a floor: the reader gets each reply in one pass. They ask for common word pairings and the verb near its subject, and keep connecting words such as "because" and "so". This follows a recent study that found pressure to be brief is one cause of hard-to-read AI text.
+
+### Fixed
+- **Codex subagent threads are counted again.** A thread started by `spawn_agent` repeats the parent's session header but no longer its token events, so usage could not match it to the parent and skipped the whole file. These threads are now counted from zero; on the machine where it was found, about 0.4% of Codex tokens had been missing.
+- **Fable 5.2 has an offline price and a short name.** Costs for it no longer show as missing when the price table cannot be downloaded, and it appears as `Fable 5.2` in tables and charts.
+
 ## [0.34.15] - 2026-11-07
 
 ### Fixed

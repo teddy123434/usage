@@ -34,6 +34,7 @@ STATUSLINE_TRANSLATIONS = {
         "weekly": "本週",
         "context": "對話窗",
         "remaining_prefix": "剩",
+        "effort_xhigh": "深思熟慮",
         "effort_high": "深思",
         "effort_normal": "標準",
         "effort_low": "速答",
@@ -43,6 +44,7 @@ STATUSLINE_TRANSLATIONS = {
         "weekly": "本周",
         "context": "对话窗",
         "remaining_prefix": "剩",
+        "effort_xhigh": "深思熟虑",
         "effort_high": "深思",
         "effort_normal": "标准",
         "effort_low": "速答",
@@ -52,6 +54,7 @@ STATUSLINE_TRANSLATIONS = {
         "weekly": "Weekly",
         "context": "Context",
         "remaining_prefix": "left",
+        "effort_xhigh": "Extended",
         "effort_high": "Deep",
         "effort_normal": "Standard",
         "effort_low": "Quick",
@@ -61,6 +64,7 @@ STATUSLINE_TRANSLATIONS = {
         "weekly": "週間",
         "context": "コンテキスト",
         "remaining_prefix": "残り",
+        "effort_xhigh": "長考",
         "effort_high": "熟考",
         "effort_normal": "標準",
         "effort_low": "即答",
@@ -70,6 +74,7 @@ STATUSLINE_TRANSLATIONS = {
         "weekly": "주간",
         "context": "컨텍스트",
         "remaining_prefix": "남음",
+        "effort_xhigh": "심사숙고",
         "effort_high": "깊은 사고",
         "effort_normal": "표준",
         "effort_low": "빠른 답변",
@@ -293,7 +298,8 @@ def _usage_cached_quota(now: Optional[datetime] = None) -> Dict[str, Dict[str, f
         with open(USAGE_AGY_CACHE, encoding="utf-8") as fh:
             cache = _as_dict(json.load(fh))
         fetched_at = datetime.fromisoformat(str(cache.get("fetched_at")))
-        age = ((now or datetime.now(timezone.utc)) - fetched_at).total_seconds()
+        now = now or datetime.now(timezone.utc)
+        age = (now - fetched_at).total_seconds()
     except (OSError, ValueError, TypeError):
         return {}
     if not 0 <= age <= _CACHE_MAX_AGE_SECONDS:
@@ -312,6 +318,14 @@ def _usage_cached_quota(now: Optional[datetime] = None) -> Dict[str, Dict[str, f
                 (five_hour_key, group.get("five_hour")),
                 (weekly_key, group.get("weekly")),
             ):
+                if key == weekly_key and group.get("weekly_fetched_at") is not None:
+                    try:
+                        weekly_at = datetime.fromisoformat(str(group["weekly_fetched_at"]))
+                        weekly_age = (now - weekly_at).total_seconds()
+                    except (ValueError, TypeError):
+                        continue
+                    if not 0 <= weekly_age <= _CACHE_MAX_AGE_SECONDS:
+                        continue
                 if window is None:
                     continue
                 window = _as_dict(window)
@@ -343,10 +357,16 @@ def _quota_parts(data: Dict[str, Any], bar_width: int) -> List[Tuple[str, str, s
         reset = _as_float(entry.get("reset_in_seconds"))
         reset_str = ""
         if reset is not None and reset > 0:
+            now = datetime.now()
+            reset_dt = datetime.fromtimestamp(now.timestamp() + reset)
+            clock = f"{reset_dt:%H:%M}"
+            if reset_dt.date() != now.date():
+                clock = f"{reset_dt.month}/{reset_dt.day} {clock}"
             if lang in ("zh-TW", "zh-CN"):
-                reset_str = f" ({_t('remaining_prefix')}{fmt_duration(reset)})"
+                remaining_text = f"{_t('remaining_prefix')}{fmt_duration(reset)}"
             else:
-                reset_str = f" ({fmt_duration(reset)} {_t('remaining_prefix')})"
+                remaining_text = f"{fmt_duration(reset)} {_t('remaining_prefix')}"
+            reset_str = f" {C['dim']}{clock}({remaining_text}){C['reset']}"
         parts.append(
             (
                 f"{C['blue']}{label}:{C['reset']}{progress_bar(pct, bar_width)}{reset_str}",
@@ -357,7 +377,7 @@ def _quota_parts(data: Dict[str, Any], bar_width: int) -> List[Tuple[str, str, s
     return parts
 
 
-_EFFORT_SUFFIXES = {"(low)": "low", "(medium)": "medium", "(high)": "high"}
+_EFFORT_SUFFIXES = {"(low)": "low", "(medium)": "medium", "(high)": "high", "(xhigh)": "xhigh"}
 
 
 def _split_effort_suffix(name: str) -> Tuple[str, Optional[str]]:
@@ -409,24 +429,24 @@ def _render_core(data: Dict[str, Any]) -> str:
                 "low": _t("effort_low"),
                 "medium": _t("effort_normal"),
                 "high": _t("effort_high"),
+                "xhigh": _t("effort_xhigh"),
             }.get(effort.lower(), effort)
             model_name += f"/{effort_label}"
         model_parts.append(f"{C['dim']}{C['magenta']}{safe_text(model_name)}{C['reset']}")
 
-    full = project_parts + [part[0] for part in quota_parts] + context_parts[:1] + model_parts
-    if vlen(" | ".join(full)) <= width:
-        selected = full
-    else:
-        no_reset = (
-            project_parts + [part[1] for part in quota_parts] + context_parts[:1] + model_parts
-        )
-        if vlen(" | ".join(no_reset)) <= width:
-            selected = no_reset
-        else:
-            selected = (
-                project_parts + [part[2] for part in quota_parts] + context_parts[1:2] + model_parts
-            )
-    return " | ".join(selected) if selected else "usage"
+    # Two lines like the Claude status line: quota first, model and context below.
+    first = project_parts + [part[0] for part in quota_parts]
+    for level in (1, 2):
+        if vlen(" | ".join(first)) <= width:
+            break
+        first = project_parts + [part[level] for part in quota_parts]
+
+    second = model_parts + context_parts[:1]
+    if vlen(" | ".join(second)) > width:
+        second = model_parts + context_parts[1:2]
+
+    lines = [" | ".join(line) for line in (first, second) if line]
+    return "\n".join(lines) if lines else "usage"
 
 
 def render(data: Dict[str, Any]) -> str:
