@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Self
 
@@ -20,6 +20,44 @@ from analyzer import persona_loader, reporter, subscription
 from analyzer.aggregator import aggregate_sessions
 from loaders import codex_loader, history_loader
 from usage_common import pricing
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_project_cost_known_requires_a_priced_model(
+    monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    from ui import html_report
+
+    now = datetime.now(UTC)
+    entries = [
+        _entry(
+            when=now,
+            session_id="one",
+            model="unknown",
+            project="worker-project",
+            agent_id="antigravity",
+            input_tokens=100,
+        )
+    ]
+    if mixed:
+        entries.append(
+            _entry(
+                when=now,
+                session_id="two",
+                model="priced",
+                project="worker-project",
+                agent_id="antigravity",
+                input_tokens=100,
+            )
+        )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: entries)
+    monkeypatch.setattr(reporter, "calculate_cost", lambda _entry: 0.0)
+    data = reporter.build_report_data([AgentInfo("antigravity", "Antigravity", "", True)], "today")
+    assert data["by_project"][0]["cost_known"] is mixed
+    rendered = html_report._render_project_section(data, "en")
+    assert ("$0.00" in rendered) is mixed
+    if not mixed:
+        assert "—" in rendered
 
 
 def _empty_year_payload() -> dict[str, Any]:
@@ -872,6 +910,8 @@ def test_cube_boundary_values_do_not_create_empty_indexes(
     empty = reporter.build_report_data([agent], "today")
     expected_cube: reporter.CubeReportData = {
         "today": "2026-05-21",
+        "claude_activity_dates": [],
+        "unknown_ledger_dates": [],
         "dates": [],
         "agents": [],
         "models": [],
@@ -1355,7 +1395,7 @@ def test_read_year_ledger_accepts_days_without_agent_versions_and_persists_new_d
     )
     assert year_data["wrapped"]["total_tokens"] == 4700
     assert reporter._YEAR_LEDGER_SCHEMA == 1
-    assert reporter._YEAR_CACHE_SCHEMA == 9
+    assert reporter._YEAR_CACHE_SCHEMA == 11
 
     persisted = json.loads(reporter.YEAR_LEDGER_PATH.read_text(encoding="utf-8"))
     assert persisted["days"]["2026-11-01"]["agent_versions"] == {"antigravity": 2}
@@ -1363,3 +1403,266 @@ def test_read_year_ledger_accepts_days_without_agent_versions_and_persists_new_d
     assert reporter._read_year_ledger()["days"]["2026-11-01"]["agent_versions"] == {
         "antigravity": 2
     }
+
+
+@pytest.mark.parametrize("coverage", ["none", "claude-code", "unknown", "codex"])
+def test_report_claude_activity_preserves_usage_and_bounds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, coverage: str
+) -> None:
+    import json
+
+    from loaders import claude_paths
+
+    config = tmp_path / "activity"
+    config.mkdir()
+    monkeypatch.setattr(claude_paths, "claude_config_dirs", lambda: [config])
+    activity_file = config / "stats-cache.json"
+    activity_file.write_text(
+        json.dumps(
+            {
+                "dailyActivity": [
+                    {"date": day, "messageCount": 290}
+                    for day in ["2026-04-01", "2026-04-27", "2026-04-28", "2026-05-01"]
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 4, 28, 12, tzinfo=UTC))
+    )
+    entries = [
+        _entry(
+            when=datetime(2026, 4, 26, 12, tzinfo=UTC),
+            session_id="codex",
+            model="priced",
+            project="proj",
+            agent_id="codex",
+            input_tokens=100,
+            cost_usd=1.0,
+        )
+    ]
+    if coverage in {"claude-code", "codex"}:
+        entries.append(
+            _entry(
+                when=datetime(2026, 4, 27, 12, tzinfo=UTC),
+                session_id="covered",
+                model="priced",
+                project="proj",
+                agent_id=coverage,
+                input_tokens=50,
+                cost_usd=0.5,
+            )
+        )
+    if coverage == "unknown":
+        _write_year_ledger_days(
+            {
+                "2026-04-27": _ledger_day_payload(
+                    total_tokens=50,
+                    cost=0.5,
+                    agent_tokens={"unknown": 50},
+                    model_tokens={"unknown": 50},
+                    project_tokens={"unknown": 50},
+                    sessions=0,
+                )
+            }
+        )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: entries)
+    monkeypatch.setattr(reporter, "calculate_cost", lambda entry: float(entry.cost_usd or 0.0))
+    agents = [AgentInfo("codex", "Codex", "", True)]
+    data = reporter.build_report_data(agents, "all")
+    assert data["summary"]["active_days"] == 3
+    expected_missing = (
+        ["2026-04-28"] if coverage in {"claude-code", "unknown"} else ["2026-04-27", "2026-04-28"]
+    )
+    assert data["claude_missing_dates"] == expected_missing
+    assert data["claude_missing_days"] == len(expected_missing)
+    assert data["date_from"] == "2026-04-26"
+    assert data["date_to"] == "2026-04-28"
+    assert data["cube"]["claude_activity_dates"] == ["2026-04-27", "2026-04-28"]
+    # Removing the activity source changes only activity metadata and active-day counts.
+    activity_file.write_text("{}", encoding="utf-8")
+    baseline = reporter.build_report_data(agents, "all")
+    for key in ["by_agent", "by_model", "by_project", "daily_trend", "comparison", "sessions"]:
+        assert dict(data)[key] == dict(baseline)[key]
+    for key in data["summary"]:
+        if key != "active_days":
+            assert dict(data["summary"])[key] == dict(baseline["summary"])[key]
+    assert data["cube"]["rows"] == baseline["cube"]["rows"]
+
+
+def test_report_zero_token_messages_do_not_count_as_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 4, 28, 12, tzinfo=UTC))
+    )
+    monkeypatch.setattr(
+        reporter,
+        "_load_agent_entries",
+        lambda *_args: [
+            _entry(
+                when=datetime(2026, 4, 28, 12, tzinfo=UTC),
+                session_id="empty",
+                model="priced",
+                project="proj",
+                agent_id="codex",
+                input_tokens=0,
+            )
+        ],
+    )
+    data = reporter.build_report_data([AgentInfo("codex", "Codex", "", True)], "today")
+    assert data["summary"]["active_days"] == 0
+
+
+def test_report_activity_only_day_has_no_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from analyzer import claude_activity
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 4, 27, 12, tzinfo=UTC))
+    )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: [])
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset({date(2026, 4, 27)}))
+    data = reporter.build_report_data([], "today")
+    assert data["summary"]["active_days"] == 1
+    assert data["claude_missing_dates"] == ["2026-04-27"]
+    assert data["claude_missing_days"] == 1
+    assert data["summary"]["total_tokens"] == 0
+    assert data["summary"]["cost_usd"] == 0
+    assert data["daily_trend"] == [{"date": "2026-04-27", "tokens": 0, "cost": 0.0}]
+    assert data["cube"]["rows"] == []
+
+
+def test_report_unknown_ledger_excludes_missing_even_without_synthetic_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from analyzer import claude_activity
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 4, 27, 12, tzinfo=UTC))
+    )
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset({date(2026, 4, 27)}))
+    _write_year_ledger_days(
+        {
+            "2026-04-27": _ledger_day_payload(
+                total_tokens=50,
+                cost=0.5,
+                agent_tokens={"unknown": 50},
+                model_tokens={"unknown": 50},
+                project_tokens={"unknown": 50},
+                sessions=0,
+            )
+        }
+    )
+    monkeypatch.setattr(
+        reporter,
+        "_load_agent_entries",
+        lambda *_args: [
+            _entry(
+                when=datetime(2026, 4, 27, 12, tzinfo=UTC),
+                session_id="codex",
+                model="priced",
+                project="proj",
+                agent_id="codex",
+                input_tokens=100,
+            )
+        ],
+    )
+    data = reporter.build_report_data([AgentInfo("codex", "Codex", "", True)], "today")
+    assert data["claude_missing_dates"] == []
+    assert data["claude_missing_days"] == 0
+    assert data["cube"]["unknown_ledger_dates"] == ["2026-04-27"]
+    assert all(len(row) == 10 for row in data["cube"]["rows"])
+
+
+@pytest.mark.parametrize("inactive_gap", [False, True])
+def test_year_streaks_include_activity_only_days(
+    monkeypatch: pytest.MonkeyPatch, inactive_gap: bool
+) -> None:
+    from analyzer import claude_activity
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 5, 11, 12, tzinfo=UTC))
+    )
+    dates = [date(2026, 4, 26) + timedelta(days=index) for index in range(16)]
+    holes = {date(2026, 4, 27), date(2026, 5, 9), date(2026, 5, 11)}
+    entries = [
+        _entry(
+            when=datetime.combine(day, datetime.min.time(), tzinfo=UTC),
+            session_id=day.isoformat(),
+            model="priced",
+            project="proj",
+            agent_id="codex",
+            input_tokens=100,
+            cost_usd=0.5,
+        )
+        for day in dates
+        if day not in holes and (not inactive_gap or day != date(2026, 5, 1))
+    ]
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_: entries)
+    monkeypatch.setattr(reporter, "calculate_cost", lambda entry: entry.cost_usd)
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset())
+    agents = [AgentInfo("codex", "Codex", "", True)]
+    baseline = reporter.build_year_data(agents)
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset(holes))
+    data = reporter.build_year_data(agents)
+    expected = 10 if inactive_gap else 16
+    from ui import html_report
+
+    heatmap = html_report._render_contribution_section(data, "en")
+    assert html_report._t("en", "title_streak", days=expected) in heatmap
+    days = html_report._t("en", "contribution_days_unit")
+    assert heatmap.count(f"<b>{expected} {days}</b>") == 2
+    assert f"<b>{expected} {days}</b>" in html_report._render_wrapped_section(data, "en")
+    assert data["contribution"]["current_streak"] == expected
+    assert data["contribution"]["longest_streak"] == expected
+    assert data["wrapped"]["longest_streak"] == expected
+    assert (
+        data["contribution"]["active_days"]
+        == data["wrapped"]["active_days"]
+        == len(dates) - inactive_gap
+    )
+    for actual, original, allowed in [
+        (
+            dict(data["contribution"]),
+            dict(baseline["contribution"]),
+            {"active_days", "current_streak", "longest_streak", "weeks"},
+        ),
+        (dict(data["wrapped"]), dict(baseline["wrapped"]), {"active_days", "longest_streak"}),
+    ]:
+        assert {k: v for k, v in actual.items() if k not in allowed} == {
+            k: v for k, v in original.items() if k not in allowed
+        }
+    assert [cell["tokens"] for week in data["contribution"]["weeks"] for cell in week] == [
+        cell["tokens"] for week in baseline["contribution"]["weeks"] for cell in week
+    ]
+
+
+def test_year_activity_colors_preserve_tokens_and_tooltips(monkeypatch: pytest.MonkeyPatch) -> None:
+    from analyzer import claude_activity
+    from ui import html_report
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 5, 11, 12, tzinfo=UTC))
+    )
+    monkeypatch.setattr(
+        claude_activity,
+        "activity_dates",
+        lambda: frozenset(
+            {
+                date(2020, 1, 1),
+                date(2026, 5, 9),
+                date(2026, 5, 11),
+                date(2026, 5, 12),
+            }
+        ),
+    )
+    data = reporter.build_year_data([])
+    cells = {cell["date"]: cell for week in data["contribution"]["weeks"] for cell in week}
+    assert cells["2026-05-09"] == {"date": "2026-05-09", "tokens": 0, "level": 1}
+    assert cells["2026-05-11"] == {"date": "2026-05-11", "tokens": 0, "level": 1}
+    assert cells["2026-05-08"]["level"] == cells["2026-05-12"]["level"] == 0
+    assert data["contribution"]["active_days"] == 2
+    assert data["contribution"]["current_streak"] == 1
+    assert data["wrapped"]["total_tokens"] == data["wrapped"]["total_cost"] == 0
+    rendered = html_report._render_contribution_section(data, "en")
+    title = html_report._t("en", "contribution_cell_title", date="2026-05-09", tokens="0")
+    assert f'class="contribution-cell level-1" title="{title}"' in rendered

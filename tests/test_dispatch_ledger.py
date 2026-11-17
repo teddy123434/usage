@@ -211,6 +211,24 @@ def test_agy_models_share_group_denominator() -> None:
     assert estimates[("antigravity", "pro", "antigravity:GEMINI MODELS")] == pytest.approx(40)
 
 
+def test_agy_hyphenated_group_model_matches(
+    paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rate_limits, "load_rate_limits", lambda: None)
+    monkeypatch.setattr(codex_loader, "load_rate_limits", lambda: None)
+    window = agy_quota_probe.AgyQuotaWindow(40, None, 120)
+    group = agy_quota_probe.AgyQuotaGroup("CLAUDE AND GPT MODELS", ["GPT-OSS"], window, window)
+    monkeypatch.setattr(
+        agy_quota_probe,
+        "_read_cache",
+        lambda: agy_quota_probe.AgyQuotaResult([group], NOW.isoformat()),
+    )
+    entry = replace(_entry(NOW, "oss", 100), agent_id="antigravity", model="gpt-oss-120b")
+    estimates, resets = ledger.estimate_sessions([entry], ledger.load_windows(), NOW)
+    assert estimates == {("antigravity", "oss", "antigravity:CLAUDE AND GPT MODELS"): 60}
+    assert resets == set()
+
+
 def test_agy_quota_uses_cache_only(
     paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -290,6 +308,23 @@ def test_session_title_falls_back_to_first_user_text(tmp_path: Path) -> None:
     )
     assert ledger._session_title(path) == "幫我整理派工帳本"
     assert ledger._session_title(tmp_path / "missing.jsonl") == ""
+
+
+def test_session_title_skips_command_wrappers(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    caveat = (
+        "<local-command-caveat>Caveat: The messages below were generated</local-command-caveat>"
+    )
+    lines = [
+        {"type": "user", "isMeta": True, "message": {"content": caveat}},
+        {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
+        {"type": "user", "message": {"content": "<local-command-stdout></local-command-stdout>"}},
+        {"type": "user", "message": {"content": [{"type": "text", "text": "<Task> 修報表"}]}},
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert ledger._session_title(path) == "<Task> 修報表"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines[:3]))
+    assert ledger._session_title(path) == ""
 
 
 def test_muse_weekly_session_estimate_reads_only_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -547,3 +582,28 @@ def test_only_displayed_titles_are_read_from_all_owned_conversations(
     assert set(calls) == {"owner-0", "owner-1", "owner-2", "owner-3", "owner-4", "owner-19"}
     assert len(calls) == 6
     assert "owner-19" in render_ledger({"dispatch_ledger": data}, "en")
+
+
+def test_untitled_conversation_renders_without_leading_separator() -> None:
+    row: ledger.LedgerRow = {
+        "date": "2026-09-26",
+        "project": "work",
+        "title": "",
+        "dispatch_count": 1,
+        "claude_pct": None,
+        "codex_pct": 30.0,
+        "agy_groups": {},
+        "claude_reset": False,
+        "codex_reset": False,
+        "agy_reset": False,
+        "total_pct": 30.0,
+    }
+    data: ledger.LedgerData = {
+        "rows": [row],
+        "unowned_codex": 0,
+        "unowned_agy": 0,
+        "used_pct": {"codex": 50.0},
+    }
+    rendered = render_ledger({"dispatch_ledger": data}, "zh-TW")
+    assert '<span class="ledger-meta"><span data-mask>work</span> · 派工 1 次</span>' in rendered
+    assert "<span data-mask></span>" not in rendered

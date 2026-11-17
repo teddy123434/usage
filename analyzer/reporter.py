@@ -22,7 +22,7 @@ import time
 from typing import Any, NotRequired, TypedDict, cast
 
 from loaders import cache_quarantine, codex_loader
-from analyzer import persona_loader
+from analyzer import claude_activity, persona_loader
 from analyzer import subscription
 from adapters import agy, claude, codex, grok, muse
 from adapters.types import AgentInfo, UsageEntry
@@ -45,7 +45,7 @@ _YEAR_WEEKS = 53
 YEAR_CACHE_PATH = Path(os.path.expanduser("~/.usage/year_cache.json"))
 YEAR_LEDGER_PATH = YEAR_CACHE_PATH.with_name("year_ledger.json")
 YEAR_CACHE_TTL_SECONDS = 6 * 3600
-_YEAR_CACHE_SCHEMA = 9
+_YEAR_CACHE_SCHEMA = 11
 _YEAR_LEDGER_SCHEMA = 1
 _LEDGER_AGENT_VERSIONS: dict[str, int] = {"antigravity": 2}
 _year_ledger_lock = threading.RLock()
@@ -99,6 +99,7 @@ class ProjectReportRow(TypedDict):
     project: str
     tokens: int
     cost: float
+    cost_known: bool
     sessions: int
     pct: float
 
@@ -150,6 +151,8 @@ class CubeModelData(TypedDict):
 
 class CubeReportData(TypedDict):
     today: NotRequired[str]
+    claude_activity_dates: NotRequired[list[str]]
+    unknown_ledger_dates: NotRequired[list[str]]
     dates: list[str]
     agents: list[CubeAgentData]
     models: list[CubeModelData]
@@ -246,6 +249,8 @@ class _ReportDataRequired(TypedDict):
 
 
 class ReportData(_ReportDataRequired, total=False):
+    claude_missing_days: int
+    claude_missing_dates: list[str]
     by_agent_model: list[AgentModelReportRow]
     cube: CubeReportData
     sessions: list[SessionRowData]
@@ -405,7 +410,7 @@ def _round_cost(value: float) -> float:
 def _load_persona_for_period(period: str) -> PersonaReportData | None:
     days_back = _period_spec(period).persona_days
     try:
-        profile = persona_loader.load_profile(days_back)
+        profile = persona_loader.load_report_profile(days_back)
     except Exception:
         return None
     return {
@@ -475,13 +480,13 @@ def _top_name(bucket: dict[str, int]) -> str | None:
 
 
 def _streaks(
-    daily_tokens: dict[date, int],
+    active_dates: set[date],
     start: date,
     end: date,
 ) -> tuple[int, int]:
     current_streak = 0
     cursor = end
-    while cursor >= start and daily_tokens.get(cursor, 0) > 0:
+    while cursor >= start and cursor in active_dates:
         current_streak += 1
         cursor -= timedelta(days=1)
 
@@ -489,7 +494,7 @@ def _streaks(
     streak = 0
     cursor = start
     while cursor <= end:
-        if daily_tokens.get(cursor, 0) > 0:
+        if cursor in active_dates:
             streak += 1
             longest_streak = max(longest_streak, streak)
         else:
@@ -548,6 +553,16 @@ def _normalize_project_tokens(tokens: dict[str, int]) -> dict[str, int]:
     return normalized
 
 
+def _normalize_model_tokens(tokens: dict[str, int]) -> dict[str, int]:
+    # Ledger days written before agy names were normalized keep raw IDs such as
+    # gemini-3.8-flash-n; fold them into the priced name live entries use.
+    normalized: dict[str, int] = {}
+    for key, count in tokens.items():
+        model = agy._normalize_model(key)
+        normalized[model] = normalized.get(model, 0) + count
+    return normalized
+
+
 def _year_day_from_json(value: object) -> _YearDay | None:
     if not isinstance(value, dict):
         return None
@@ -566,7 +581,7 @@ def _year_day_from_json(value: object) -> _YearDay | None:
     day: _YearDay = {
         "total_tokens": total_tokens,
         "cost": float(cost),
-        "model_tokens": _token_map(value.get("model_tokens")),
+        "model_tokens": _normalize_model_tokens(_token_map(value.get("model_tokens"))),
         "project_tokens": _normalize_project_tokens(_token_map(value.get("project_tokens"))),
         "agent_tokens": _token_map(value.get("agent_tokens")),
         "sessions": sessions,
@@ -778,7 +793,10 @@ def _build_year_output_from_ledger(
         for agent_id, tokens in day["agent_tokens"].items():
             agent_tokens[agent_id] += tokens
 
-    active_days = sum(1 for tokens in daily_tokens.values() if tokens > 0)
+    active_dates = {day for day, tokens in daily_tokens.items() if tokens > 0} | {
+        day for day in claude_activity.activity_dates() if grid_start <= day <= today
+    }
+    active_days = len(active_dates)
     contribution_thresholds = _contribution_thresholds(list(daily_tokens.values()))
     max_tokens = max(daily_tokens.values(), default=0)
     busiest_day: BusiestDay | None = None
@@ -789,7 +807,7 @@ def _build_year_output_from_ledger(
             "tokens": max_tokens,
         }
 
-    current_streak, longest_streak = _streaks(daily_tokens, grid_start, today)
+    current_streak, longest_streak = _streaks(active_dates, grid_start, today)
 
     weeks: list[list[ContributionDay]] = []
     cursor = grid_start
@@ -801,7 +819,8 @@ def _build_year_output_from_ledger(
                 {
                     "date": cursor.isoformat(),
                     "tokens": tokens,
-                    "level": _contribution_level(tokens, contribution_thresholds),
+                    "level": _contribution_level(tokens, contribution_thresholds)
+                    or int(cursor in active_dates),
                 }
             )
             cursor += timedelta(days=1)
@@ -890,11 +909,53 @@ def persist_year_entries(entries: list[UsageEntry], today: date) -> _YearLedger:
 def _load_year_data_cached(agents: list[AgentInfo]) -> YearReportData:
     cached = _read_year_cache()
     if cached is not None:
-        return cast(YearReportData, cached)
+        return _year_with_activity(cast(YearReportData, cached), claude_activity.activity_dates())
 
     data = build_year_data(agents)
     _write_year_cache(data)
     return data
+
+
+def _year_with_activity(data: YearReportData, dates: frozenset[date]) -> YearReportData:
+    """Recount activity from the fixed grid without changing its token values."""
+    contribution = data["contribution"]
+    start, end = contribution["start"], contribution["end"]
+    active = {
+        date.fromisoformat(day["date"])
+        for week in contribution["weeks"]
+        for day in week
+        if start <= day["date"] <= end and day["tokens"] > 0
+    }
+    active.update(day for day in dates if start <= day.isoformat() <= end)
+    current_streak, longest_streak = _streaks(
+        active, date.fromisoformat(start), date.fromisoformat(end)
+    )
+    weeks: list[list[ContributionDay]] = [
+        [
+            {
+                **day,
+                "level": day["level"]
+                if day["tokens"] > 0
+                else int(date.fromisoformat(day["date"]) in active),
+            }
+            for day in week
+        ]
+        for week in contribution["weeks"]
+    ]
+    return {
+        "contribution": {
+            **contribution,
+            "weeks": weeks,
+            "active_days": len(active),
+            "current_streak": current_streak,
+            "longest_streak": longest_streak,
+        },
+        "wrapped": {
+            **data["wrapped"],
+            "active_days": len(active),
+            "longest_streak": longest_streak,
+        },
+    }
 
 
 def _read_year_cache() -> dict[str, Any] | None:
@@ -929,7 +990,8 @@ def _write_year_cache(data: YearReportData) -> None:
         payload = {
             "schema_version": _YEAR_CACHE_SCHEMA,
             "cached_at": time.time(),
-            "data": data,
+            # Activity is read afresh per report, so disk retains token-only counts, streaks and levels.
+            "data": _year_with_activity(data, frozenset()),
         }
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(payload, file, ensure_ascii=False, indent=2, sort_keys=True)
@@ -1050,7 +1112,29 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     total_tokens = sum(entry.total_tokens for entry in entries)
     total_cost = 0.0
     session_ids = {entry.session_id for entry in real_entries}
-    active_dates = {entry_dates[id(entry)] for entry in entries}
+    claude_dates = frozenset(
+        day for day in claude_activity.activity_dates() if date_from <= day <= date_to
+    )
+    active_dates = {
+        entry_dates[id(entry)] for entry in entries if entry.total_tokens > 0
+    } | claude_dates
+    claude_token_dates = {
+        entry_dates[id(entry)]
+        for entry in entries
+        if entry.agent_id == "claude-code" and entry.total_tokens > 0
+    }
+    unknown_ledger_dates = {
+        day
+        for day, value in ledger_days.items()
+        if date_from.isoformat() <= day <= date_to.isoformat()
+        and value["agent_tokens"].get("unknown", 0) > 0
+    }
+    claude_missing_dates = sorted(
+        day.isoformat()
+        for day in claude_dates
+        if day not in claude_token_dates and day.isoformat() not in unknown_ledger_dates
+    )
+    claude_missing_days = len(claude_missing_dates)
     total_days = (date_to - date_from).days + 1
     comparison = _build_comparison(raw_entries, entry_dates, period, date_from, date_to)
 
@@ -1067,7 +1151,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         }
     )
     by_project_totals: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"tokens": 0, "cost": 0.0, "sessions": set()}
+        lambda: {"tokens": 0, "cost": 0.0, "cost_known": False, "sessions": set()}
     )
     by_model_totals: dict[str, dict[str, Any]] = defaultdict(lambda: {"tokens": 0, "cost": 0.0})
     by_model_project: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -1106,6 +1190,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         project = by_project_totals[entry.project or "unknown"]
         project["tokens"] += entry.total_tokens
         project["cost"] += cost
+        project["cost_known"] = project["cost_known"] or is_model_priced(entry.model)
         if not ledger_backfill.is_ledger_entry(entry):
             project["sessions"].add(entry.session_id)
 
@@ -1166,6 +1251,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             "project": project,
             "tokens": data["tokens"],
             "cost": _round_cost(data["cost"]),
+            "cost_known": data["cost_known"],
             "sessions": len(data["sessions"]),
             "pct": _pct(data["tokens"], total_tokens),
         }
@@ -1291,6 +1377,8 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     cube_rows.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
     cube: CubeReportData = {
         "today": today.isoformat(),
+        "claude_activity_dates": sorted(day.isoformat() for day in claude_dates),
+        "unknown_ledger_dates": sorted(unknown_ledger_dates),
         "dates": cube_dates,
         "agents": cube_agents,
         "models": cube_models,
@@ -1366,6 +1454,8 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         "period_label": f"{date_from.isoformat()} -> {date_to.isoformat()}",
         "date_from": date_from.isoformat(),
         "date_to": date_to.isoformat(),
+        "claude_missing_days": claude_missing_days,
+        "claude_missing_dates": claude_missing_dates,
         "summary": {
             "total_tokens": total_tokens,
             "input_tokens": sum(entry.input_tokens for entry in real_entries),

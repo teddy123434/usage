@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -18,6 +19,7 @@ from adapters.types import AgentInfo, UsageEntry
 from analyzer import persona_loader, reporter
 from loaders import cache_quarantine, codex_loader, history_loader
 from menubar import app as menubar
+from usage_app import report
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,7 +35,7 @@ def _stub_persona_loader(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
             total_messages=0,
         )
 
-    monkeypatch.setattr("analyzer.reporter.persona_loader.load_profile", fake_load_profile)
+    monkeypatch.setattr("analyzer.reporter.persona_loader.load_report_profile", fake_load_profile)
     monkeypatch.setattr(reporter, "YEAR_CACHE_PATH", tmp_path / "year_cache.json")
     monkeypatch.setattr(reporter, "YEAR_LEDGER_PATH", tmp_path / "year_ledger.json")
 
@@ -303,6 +305,7 @@ def test_html_panels_expose_analyze_action() -> None:
 
 def test_generate_analysis_report_uses_analyzer_pipeline(
     monkeypatch: Any,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     agents = [AgentInfo("codex", "Codex", "~/.codex", True)]
     report_data: dict[str, object] = {"summary": {"total_tokens": 123}}
@@ -324,11 +327,12 @@ def test_generate_analysis_report_uses_analyzer_pipeline(
         calls["default_range"] = default_range
         return "~/.usage-reports/usage-report-test.html"
 
-    monkeypatch.setattr("adapters.registry.detect_agents", lambda: agents)
-    monkeypatch.setattr("analyzer.reporter.build_report_data", fake_build_report_data)
-    monkeypatch.setattr("ui.html_report.save_and_open", fake_save_and_open)
+    monkeypatch.setattr(report, "detect_agents", lambda: agents)
+    monkeypatch.setattr(report, "build_report_data", fake_build_report_data)
+    monkeypatch.setattr(report, "save_and_open", fake_save_and_open)
 
-    assert menubar._generate_analysis_report() == "~/.usage-reports/usage-report-test.html"
+    assert report.main(["--period", "all", "--default-range", "month"]) == 0
+    assert capsys.readouterr().out.strip() == "~/.usage-reports/usage-report-test.html"
     assert calls == {
         "agents": agents,
         "period": "all",
@@ -340,6 +344,7 @@ def test_generate_analysis_report_uses_analyzer_pipeline(
 
 def test_generate_analysis_report_propagates_language(
     monkeypatch: Any,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     agents = [AgentInfo("codex", "Codex", "~/.codex", True)]
     report_data: dict[str, object] = {"summary": {"total_tokens": 123}}
@@ -361,14 +366,12 @@ def test_generate_analysis_report_propagates_language(
         calls["default_range"] = default_range
         return "~/.usage-reports/usage-report-test.html"
 
-    monkeypatch.setattr("adapters.registry.detect_agents", lambda: agents)
-    monkeypatch.setattr("analyzer.reporter.build_report_data", fake_build_report_data)
-    monkeypatch.setattr("ui.html_report.save_and_open", fake_save_and_open)
+    monkeypatch.setattr(report, "detect_agents", lambda: agents)
+    monkeypatch.setattr(report, "build_report_data", fake_build_report_data)
+    monkeypatch.setattr(report, "save_and_open", fake_save_and_open)
 
-    assert (
-        menubar._generate_analysis_report(language="zh-TW")
-        == "~/.usage-reports/usage-report-test.html"
-    )
+    assert report.main(["--period", "all", "--default-range", "month", "--language", "zh-TW"]) == 0
+    assert capsys.readouterr().out.strip() == "~/.usage-reports/usage-report-test.html"
     assert calls == {
         "agents": agents,
         "period": "all",
@@ -400,14 +403,14 @@ def test_app_analyze_uses_project_range_period(
     delegate = menubar.AppDelegate.alloc().initWithMock_interval_(False, 60)
     monkeypatch.setattr("menubar.app.threading.Thread", InlineThread)
 
-    def fake_generate_analysis_report(
-        period: str = "month",
-        language: str | None = None,
-    ) -> str:
-        calls.append(period)
-        return "~/.usage-reports/report.html"
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # Source bootstrap embeds all report arguments in its final element.
+        for period in ("last30", "all"):
+            if f"'--default-range','{period}'" in argv[-1]:
+                calls.append(period)
+        return subprocess.CompletedProcess(argv, 0, stdout="~/.usage-reports/report.html\n")
 
-    monkeypatch.setattr(menubar, "_generate_analysis_report", fake_generate_analysis_report)
+    monkeypatch.setattr("menubar.actions.subprocess.run", fake_run)
     monkeypatch.setattr(
         delegate,
         "performSelectorOnMainThread_withObject_waitUntilDone_",
@@ -660,7 +663,7 @@ def test_build_report_data_includes_serialized_persona(monkeypatch: Any) -> None
             total_messages=3,
         )
 
-    monkeypatch.setattr("analyzer.reporter.persona_loader.load_profile", fake_load_profile)
+    monkeypatch.setattr("analyzer.reporter.persona_loader.load_report_profile", fake_load_profile)
     monkeypatch.setattr("analyzer.reporter.subscription.load_subscriptions", lambda: [])
 
     data = reporter.build_report_data([], "last7")
@@ -995,6 +998,43 @@ def test_read_year_ledger_merges_git_project_names(
     assert ledger["days"]["2026-06-17"]["project_tokens"] == {"obsidian00": 150}
     assert ledger["days"]["2026-06-17"]["model_tokens"] == {"model.git": 150}
     assert ledger["days"]["2026-06-17"]["agent_tokens"] == {"agent.git": 150}
+
+
+def test_read_year_ledger_merges_raw_agy_model_names(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ledger_path = tmp_path / "year_ledger.json"
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": reporter._YEAR_LEDGER_SCHEMA,
+                "days": {
+                    "2026-10-01": {
+                        "total_tokens": 100,
+                        "cost": 0.0,
+                        "model_tokens": {
+                            "gemini-3.8-flash-n": 40,
+                            "gemini-3.8-flash": 30,
+                            "claude-sonnet-5-5-medium": 20,
+                            "gpt-5.6-sol": 10,
+                        },
+                        "sessions": 1,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reporter, "YEAR_LEDGER_PATH", ledger_path)
+
+    ledger = reporter._read_year_ledger()
+
+    assert ledger["days"]["2026-10-01"]["model_tokens"] == {
+        "gemini-3.8-flash": 70,
+        "claude-sonnet-5-5": 20,
+        "gpt-5.6-sol": 10,
+    }
 
 
 def test_read_year_ledger_preserves_dot_git_project_name(
@@ -1373,3 +1413,118 @@ def test_build_report_data_by_model_includes_cost_known(monkeypatch: Any) -> Non
     unpriced_model = next((m for m in by_model if m["model"] == "glm-5.2"), None)
     assert unpriced_model is not None
     assert unpriced_model.get("cost_known") is False
+
+
+def test_year_activity_is_fresh_and_kept_out_of_disk_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from copy import deepcopy
+
+    from loaders import claude_paths
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 4, 28, 12, tzinfo=UTC))
+    )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: [])
+    monkeypatch.setattr(claude_paths, "claude_config_dirs", lambda: [tmp_path])
+    activity_file = tmp_path / "stats-cache.json"
+    activity_file.write_text(
+        json.dumps(
+            {
+                "dailyActivity": [
+                    {"date": day, "messageCount": 290}
+                    for day in ["2020-01-01", "2026-04-27", "2026-04-29"]
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = reporter._load_year_data_cached([])
+    assert data["contribution"]["active_days"] == data["wrapped"]["active_days"] == 1
+    cached_bytes = reporter.YEAR_CACHE_PATH.read_bytes()
+    cached = json.loads(cached_bytes)
+    assert cached["data"]["contribution"]["active_days"] == 0
+    assert cached["data"]["wrapped"]["active_days"] == 0
+    assert set(cached["data"]) == {"contribution", "wrapped"}
+    assert cached["schema_version"] == 11
+    assert all(day["tokens"] == 0 for week in data["contribution"]["weeks"] for day in week)
+    assert data["wrapped"]["total_tokens"] == data["wrapped"]["total_cost"] == 0
+    activity_file.write_text(
+        json.dumps(
+            {
+                "dailyActivity": [
+                    {"date": day, "messageCount": 1} for day in ["2026-04-27", "2026-04-28"]
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(reporter, "build_year_data", lambda _: pytest.fail("must use year cache"))
+    warm = reporter._load_year_data_cached([])
+    assert warm["contribution"]["active_days"] == warm["wrapped"]["active_days"] == 2
+    activity_file.write_text("{}", encoding="utf-8")
+    empty = reporter._load_year_data_cached([])
+    assert empty["contribution"]["active_days"] == empty["wrapped"]["active_days"] == 0
+    unchanged = deepcopy(data)
+    unchanged["contribution"]["active_days"] = 0
+    unchanged["wrapped"]["active_days"] = 0
+    unchanged["contribution"]["current_streak"] = 0
+    unchanged["contribution"]["longest_streak"] = 0
+    unchanged["wrapped"]["longest_streak"] = 0
+    for week in unchanged["contribution"]["weeks"]:
+        for cell in week:
+            cell["level"] = 0
+    assert empty == unchanged
+    assert reporter.YEAR_CACHE_PATH.read_bytes() == cached_bytes
+
+
+def test_year_cache_hit_refreshes_activity_streaks_and_colors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from copy import deepcopy
+
+    from analyzer import claude_activity
+
+    monkeypatch.setattr(
+        reporter, "datetime", _fixed_datetime(datetime(2026, 5, 11, 12, tzinfo=UTC))
+    )
+    entries = [
+        UsageEntry(
+            timestamp=datetime(2026, 5, day, 12, tzinfo=UTC),
+            session_id=str(day),
+            message_id=str(day),
+            request_id="",
+            model="priced",
+            project="proj",
+            agent_id="codex",
+            input_tokens=100,
+            output_tokens=0,
+            cache_creation_tokens=0,
+            cache_read_tokens=0,
+            cost_usd=0.0,
+        )
+        for day in [8, 10]
+    ]
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_: entries)
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset())
+    agents = [AgentInfo("codex", "Codex", "", True)]
+    baseline = reporter._load_year_data_cached(agents)
+    cache_bytes = reporter.YEAR_CACHE_PATH.read_bytes()
+    monkeypatch.setattr(
+        claude_activity, "activity_dates", lambda: frozenset({date(2026, 5, 9), date(2026, 5, 11)})
+    )
+    fresh = reporter.build_year_data(agents)
+    monkeypatch.setattr(reporter, "build_year_data", lambda _: pytest.fail("must use year cache"))
+    cached = reporter._load_year_data_cached(agents)
+    assert cached["contribution"]["current_streak"] == 4
+    assert cached["contribution"]["longest_streak"] == cached["wrapped"]["longest_streak"] == 4
+    assert cached == fresh
+    assert reporter.YEAR_CACHE_PATH.read_bytes() == cache_bytes
+    original = deepcopy(fresh)
+    reporter._write_year_cache(fresh)
+    assert fresh == original
+    assert json.loads(reporter.YEAR_CACHE_PATH.read_text())["data"] == baseline
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset())
+    assert reporter._load_year_data_cached(agents) == baseline
+    assert reporter._year_with_activity(fresh, frozenset()) == baseline

@@ -168,11 +168,14 @@ REPORT_FILTER_JS = r"""(() => {
     const previousBounds = {from: formatDate(previousFrom), to: formatDate(previousTo)};
     const previousRows = cube.rows.filter(rowMatches(previousBounds));
     const byDay = {};
+    const claudeTokenDates = new Set();
     let unpricedTokens = 0;
     rows.forEach((row) => {
       const tokens = rowTokens(row);
       const day = cube.dates[Number(row[0])];
       byDay[day] = (byDay[day] || 0) + tokens;
+      const agent = cube.agents[Number(row[1])];
+      if (tokens > 0 && agent && agent.id === 'claude-code') claudeTokenDates.add(day);
       const model = cube.models[Number(row[2])];
       if (!model || !model.cost_known || (row[10] === 1 && !Number(row[8]))) unpricedTokens += tokens;
     });
@@ -197,6 +200,15 @@ REPORT_FILTER_JS = r"""(() => {
       const model = cube.models[Number(modelIndex)];
       topModel = model ? String(model.name) : '';
     });
+    const activeDates = new Set(Object.keys(byDay).filter((day) => byDay[day] > 0));
+    const claudeDates = new Set((cube.claude_activity_dates || [])
+      .filter((day) => day >= bounds.from && day <= bounds.to));
+    const unknownLedgerDates = new Set(cube.unknown_ledger_dates || []);
+    claudeDates.forEach((day) => activeDates.add(day));
+    const claudeMissingDates = Array.from(claudeDates).filter((day) =>
+      !claudeTokenDates.has(day) && !unknownLedgerDates.has(day)
+    ).sort();
+    const claudeMissingDays = claudeMissingDates.length;
     return {
       topModel,
       bounds,
@@ -208,7 +220,9 @@ REPORT_FILTER_JS = r"""(() => {
         const day = cube.dates[Number(session.date_idx)];
         return Boolean(day && day >= bounds.from && day <= bounds.to);
       }).length,
-      activeDays: Object.values(byDay).filter((tokens) => tokens > 0).length,
+      activeDays: activeDates.size,
+      claudeMissingDays,
+      claudeMissingDates,
       totalDays,
       peakDate,
       peakTokens: Math.max(0, peakTokens),
@@ -342,6 +356,10 @@ REPORT_FILTER_JS = r"""(() => {
   function displayName(value) {
     const text = value == null ? '' : String(value);
     return (!text || text === 'unknown') ? (shareConfig.unknown || 'unknown') : text;
+  }
+
+  function isUnattributed(value) {
+    return value == null || value === '' || value === 'unknown';
   }
 
   function modelColor(name) {
@@ -480,6 +498,7 @@ REPORT_FILTER_JS = r"""(() => {
 
   const toolMetadata = new Map();
   document.querySelectorAll('.tools-section .tool-row').forEach((row) => {
+    if (row.dataset.agentId !== undefined && isUnattributed(row.dataset.agentId)) return;
     const name = rowName(row, '.sub-agent');
     const plan = row.querySelector('.sub-plan');
     const since = row.querySelector('.sub-since');
@@ -497,12 +516,12 @@ REPORT_FILTER_JS = r"""(() => {
     const head = document.createElement('div');
     head.className = 'tool-head hlabel';
     appendTextSpan(head, 'arrow', '▸');
-    appendTextSpan(head, 'sub-agent', displayName(agent.name));
+    appendTextSpan(head, 'sub-agent', isUnattributed(agent.id) ? shareConfig.unattributedTools : displayName(agent.name));
     const metadata = toolMetadata.get(String(agent.id)) || toolMetadata.get(`name:${agent.name}`);
     appendToolPlan(head, metadata);
     row.append(head);
     const share = total ? item.tokens / total * 100 : 0;
-    appendLane(row, share, `${share.toFixed(1)}%`, item, null, true);
+    appendLane(row, share, `${share.toFixed(1)}%`, item, null, item.costKnown);
     return row;
   }
 
@@ -536,14 +555,15 @@ REPORT_FILTER_JS = r"""(() => {
     const byAgent = aggregateRows(summary.rows, 1);
     const entries = Object.entries(byAgent)
       .map(([agentIndex, item]) => ({agentIndex: Number(agentIndex), ...item}))
-      .sort((left, right) => right.tokens - left.tokens || left.agentIndex - right.agentIndex);
+      .sort((left, right) => Number(isUnattributed(cube.agents[left.agentIndex]?.id)) - Number(isUnattributed(cube.agents[right.agentIndex]?.id)) || right.tokens - left.tokens || left.agentIndex - right.agentIndex);
     const usedIds = new Set();
     entries.forEach((item, index) => {
       const agent = cube.agents[item.agentIndex];
       if (!agent) return;
       usedIds.add(String(agent.id));
       const groupRow = createToolRow(agent, item, summary.tokens);
-      if (index === 0) groupRow.querySelector('.hbar').style.background = 'var(--chart-accent)';
+      if (isUnattributed(agent.id)) groupRow.querySelector('.hbar').style.background = 'var(--chart-neutral)';
+      else if (index === 0) groupRow.querySelector('.hbar').style.background = 'var(--chart-accent)';
       tools.append(groupRow);
       const byModel = aggregateRows(
         summary.rows,
@@ -568,7 +588,8 @@ REPORT_FILTER_JS = r"""(() => {
         String(agent.id) === key || `name:${agent.name}` === key
       ));
       if (!matchedAgent || !usedIds.has(String(matchedAgent.id))) {
-        tools.append(createSubscriptionOnlyRow(metadata));
+        const unattributed = Array.from(tools.querySelectorAll('.tool-row')).find((row) => row.dataset.agentId !== undefined && isUnattributed(row.dataset.agentId));
+        tools.insertBefore(createSubscriptionOnlyRow(metadata), unattributed || null);
       }
     });
   }
@@ -587,25 +608,33 @@ REPORT_FILTER_JS = r"""(() => {
       }))
       .filter((item) => item.tokens > 0 || item.cost > 0)
       .sort((left, right) => right.tokens - left.tokens || left.projectIndex - right.projectIndex);
-    const displayed = projects.slice(0, 10);
+    const unattributed = projects.filter((project) => isUnattributed(project.name));
+    const displayed = projects.filter((project) => !isUnattributed(project.name)).slice(0, 10);
     displayed.forEach((project, index) => {
       const row = createRankRow(
         project.name,
         project,
         summary.tokens,
         index === 0 ? 'var(--chart-accent)' : null,
-        // _render_project_section() 無條件顯示花費，這裡跟著一致
-        {projectIndex: project.projectIndex, costKnown: true, showShare: true}
+        {projectIndex: project.projectIndex, showShare: true}
       );
       list.append(row);
       bindProjectRow(row);
     });
-    const remaining = summary.tokens - displayed.reduce((sum, project) => sum + project.tokens, 0);
+    const remaining = summary.tokens - [...displayed, ...unattributed].reduce((sum, project) => sum + project.tokens, 0);
     if (remaining > 0) {
-      const cost = Math.max(0, summary.cost - displayed.reduce((sum, project) => sum + project.cost, 0));
+      const cost = Math.max(0, summary.cost - [...displayed, ...unattributed].reduce((sum, project) => sum + project.cost, 0));
       const other = createRankRow(shareConfig.projectOthers, {tokens: remaining, cost}, summary.tokens, 'var(--chart-neutral)', {costKnown: true, showShare: true});
       other.dataset.projectOther = 'true';
       list.append(other);
+    }
+    if (unattributed.length) {
+      const item = {
+        tokens: unattributed.reduce((sum, project) => sum + project.tokens, 0),
+        cost: unattributed.reduce((sum, project) => sum + project.cost, 0),
+        costKnown: unattributed.some((project) => project.costKnown),
+      };
+      list.append(createRankRow(shareConfig.unattributedProjects, item, summary.tokens, 'var(--chart-neutral)', {costKnown: item.costKnown, showShare: true}));
     }
     if (!projects.length && remaining <= 0) {
       const empty = document.createElement('div');
@@ -651,6 +680,37 @@ REPORT_FILTER_JS = r"""(() => {
       .replace('{active}', summary.activeDays)
       .replace('{total}', summary.totalDays), shareConfig.kpiActiveHint);
     updateCard('peak', summary.peakDate, `${formatTokens(summary.peakTokens)} ${shareConfig.tokens}`);
+  }
+
+  function rebuildMissingUsage(summary) {
+    const appendix = document.querySelector('.report-appendix');
+    if (!appendix) return;
+    const previous = appendix.querySelector('.missing-usage-section');
+    if (previous) previous.remove();
+    const dates = summary.claudeMissingDates;
+    if (!dates.length) return;
+    const ranges = [];
+    let start = dates[0]; let end = start;
+    function addRange() { ranges.push(start === end ? start : `${start}–${end}`); }
+    dates.slice(1).forEach((day) => {
+      if (formatDate(shiftDate(parseDate(end), 1)) === day) end = day;
+      else { addRange(); start = end = day; }
+    });
+    addRange();
+    const section = document.createElement('section');
+    section.className = 'section missing-usage-section';
+    const prompt = document.createElement('div'); prompt.className = 'prompt';
+    appendTextSpan(prompt, '', '[usage]>');
+    appendTextSpan(prompt, 'prompt-title', ` ${shareConfig.missingUsageTitle}`);
+    const rule = document.createElement('div'); rule.className = 'rule';
+    rule.setAttribute('aria-hidden', 'true');
+    rule.textContent = '────────────────────────────────────────────────────────';
+    const body = document.createElement('p'); body.className = 'pricing-hint';
+    body.textContent = shareConfig.missingUsageBody
+      .replace('{days}', summary.claudeMissingDays)
+      .replace('{ranges}', ranges.join(shareConfig.sourceSeparator));
+    section.append(prompt, rule, body);
+    appendix.append(section);
   }
 
   function updateNarrative(summary) {
@@ -1081,17 +1141,19 @@ REPORT_FILTER_JS = r"""(() => {
     const pct = (value, total) => total ? Math.floor(value / total * 100 + 0.5) : 0;
     const agents = Object.entries(aggregateRows(summary.rows, 1))
       .map(([index, item]) => ({index: Number(index), ...item}))
-      .filter((item) => item.tokens > 0)
+      .filter((item) => item.tokens > 0 && !isUnattributed(cube.agents[item.index]?.id))
       .sort((a, b) => b.tokens - a.tokens || a.index - b.index);
     const titles = {
       tools: text('tools_section'), projects: text('project_section'),
       trend: text('trend_section'), composition: text('composition_section'),
       sessions: text('session_section'),
     };
-    if (agents.length) titles.tools = text(agents.length === 1 ? 'title_tools_single' : 'title_tools_top', {
+    if (agents.length) titles.tools = text(agents.length === 1 && agents[0].tokens >= summary.tokens ? 'title_tools_single' : 'title_tools_top', {
       tool: displayName(cube.agents[agents[0].index].name), pct: pct(agents[0].tokens, summary.tokens),
     });
-    const projects = Object.values(aggregateRows(summary.rows, 3))
+    const projects = Object.entries(aggregateRows(summary.rows, 3))
+      .filter(([index]) => !isUnattributed(cube.projects[Number(index)]))
+      .map(([, item]) => item)
       .filter((item) => item.tokens > 0).sort((a, b) => b.tokens - a.tokens);
     if (projects.length >= 3) titles.projects = text('title_projects_top3', {
       pct: pct(projects.slice(0, 3).reduce((sum, p) => sum + p.tokens, 0), summary.tokens),
@@ -1152,6 +1214,7 @@ REPORT_FILTER_JS = r"""(() => {
     if (window.usageReportDaily && window.usageReportDaily.rebuildPricing) {
       window.usageReportDaily.rebuildPricing(summary);
     }
+    rebuildMissingUsage(summary);
     rebuildSessions(summary);
     updateSectionHeadings(summary);
     updatePeriod(summary.bounds);
