@@ -190,5 +190,41 @@
       "ja": "Catppuccin",
       "ko": "Catppuccin"
     }
+  },
+  {
+    "id": "maple",
+    "width": 364.0,
+    "height": 1324.0,
+    "names": {
+      "en": "Maple Dusk",
+      "zh-TW": "楓紅暮色",
+      "zh-CN": "枫红暮色",
+      "ja": "紅葉の夕暮れ",
+      "ko": "단풍 노을"
+    }
+  },
+  {
+    "id": "felt",
+    "width": 364.0,
+    "height": 1328.0,
+    "names": {
+      "en": "Plush Pals",
+      "zh-TW": "絨毛小夥伴",
+      "zh-CN": "绒毛小伙伴",
+      "ja": "ぬいぐるみのなかま",
+      "ko": "봉제 친구들"
+    }
+  },
+  {
+    "id": "skyline",
+    "width": 364.0,
+    "height": 1324.0,
+    "names": {
+      "en": "Skyline",
+      "zh-TW": "天際線",
+      "zh-CN": "天际线",
+      "ja": "スカイライン",
+      "ko": "스카이라인"
+    }
   }
 ]

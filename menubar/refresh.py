@@ -109,7 +109,7 @@ def load_sources(app: _RefreshApp) -> RefreshSources:
         logger.debug("refresh_timing stage=%s elapsed_ms=%.1f", "grok_load", elapsed_ms)
     grok_projection = grok_result.projection or menubar_grok.fallback_projection(app.language)
     muse_result = menubar_muse.load_refresh_result(
-        app.language, allow_probe=not _hide_muse_enabled()
+        app.language, allow_paid_probe=not _hide_muse_enabled()
     )
     muse_projection = muse_result.projection or menubar_muse.fallback_projection(app.language)
     return RefreshSources(
@@ -142,6 +142,8 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
     project_rows_30d = list(fallback_state.projects_30d)
     project_rows_all = list(fallback_state.projects_all)
     today_total = fallback_state.today_total
+    today_by_service = fallback_state.today_by_service
+    today_share_agy_tokens = None
     yesterday_total = fallback_state.yesterday_total
     hide_claude = fallback_state.hide_claude
     hide_codex = fallback_state.hide_codex
@@ -172,12 +174,15 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
                 project_rows_all,
             ) = menubar_state.project_rows_for_windows(all_entries)
         sources.measure("project_rows_windows", started_at)
-        today_total = menubar_state._today_total(app.mock, entries=all_entries)
+        today_total, today_by_service = menubar_state._today_usage(app.mock, entries=all_entries)
         yesterday_total = menubar_state._yesterday_total(app.mock, entries=all_entries)
         hide_claude = _hide_claude_enabled()
         hide_codex = _hide_codex_enabled()
         hide_agy = agy_result.hide_agy or _hide_agy_enabled()
         hide_grok = grok_result.hide_grok or _hide_grok_enabled()
+        today_share_agy_tokens = menubar_state._today_share_agy_tokens(
+            today_total.day, mock=app.mock
+        )
     except Exception:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("local usage refresh failed", exc_info=True)
@@ -223,6 +228,7 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
             burn_rate_trackers=app.burn_rate_trackers,
             today_total=today_total,
             yesterday_total=yesterday_total,
+            today_by_service=today_by_service,
             show_install_button=show_install_button,
             hide_claude=hide_claude,
             hide_codex=hide_codex,
@@ -285,6 +291,7 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
         state.projects_30d = project_rows_30d
         state.projects_all = project_rows_all
         state.today_total = today_total
+        state.today_by_service = today_by_service
         state.yesterday_total = yesterday_total
         state.hide_claude = hide_claude
         state.hide_codex = hide_codex
@@ -292,6 +299,7 @@ def build_result(app: _RefreshApp, sources: RefreshSources) -> dict[str, Any]:
         state.hide_grok = hide_grok
         state.card_order = card_order
 
+    state.today_share_agy_tokens = today_share_agy_tokens
     if not app.mock:
         quota_snapshot.write_snapshot()
         model_registry.update(entries=all_entries)

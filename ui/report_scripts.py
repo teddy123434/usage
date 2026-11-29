@@ -103,8 +103,11 @@ function closeShareModal() {
   }
 }
 
-function buildShareFilename(ext) {
-  return `usage-report-${new Date().toISOString().slice(0, 10)}.${ext}`;
+function buildShareFilename(ext, bounds = window.usageReportFilter?.currentBounds?.()) {
+  // 檔名帶資料涵蓋的日期，隔幾個月打開也知道是哪段；舊報表沒有日期篩選器才用匯出當天。
+  const range = !bounds ? new Date().toISOString().slice(0, 10)
+    : bounds.from === bounds.to ? bounds.from : `${bounds.from}_${bounds.to}`;
+  return `usage-report-${range}.${ext}`;
 }
 
 let snakeTimer = null;
@@ -245,11 +248,21 @@ async function withShareableReport(maskProjects, callback) {
 }
 
 async function downloadHtml(maskProjects) {
-  const html = await withShareableReport(maskProjects, async () => (
-    '<!doctype html>\\n' + document.documentElement.outerHTML
-  ));
+  const bounds = window.usageReportFilter?.currentBounds?.() || null;
+  const shortcut = window.usageReportFilter?.currentShortcut?.();
+  const html = await withShareableReport(maskProjects, async () => {
+    const root = document.documentElement.cloneNode(true);
+    if (bounds) {
+      const {dataset} = root.querySelector('body');
+      dataset.exportFrom = bounds.from;
+      dataset.exportTo = bounds.to;
+      if (shortcut) dataset.exportShortcut = shortcut;
+      else delete dataset.exportShortcut;
+    }
+    return '<!doctype html>\\n' + root.outerHTML;
+  });
   const blob = new Blob([html], {type: 'text/html'});
-  downloadBlob(blob, buildShareFilename('html'));
+  downloadBlob(blob, buildShareFilename('html', bounds));
 }
 
 async function downloadCsv(maskProjects) {

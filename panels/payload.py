@@ -6,12 +6,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
+import time
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from usage_common.i18n import _load_i18n_bundle
+from usage_common.i18n import _load_i18n_bundle, _t
 
 if TYPE_CHECKING:
     from menubar.state import PeriodTotal, PopoverState, QuotaRowState
@@ -48,7 +50,8 @@ def _new_state_payload(view: Any, payload: dict[str, object]) -> str | None:
 def _load_panel_html(filename: str) -> str:
     html = Path(resolve_resource(f"panels/{filename}")).read_text(encoding="utf-8")
     return (
-        html.replace("{{CLAUDE_ICON}}", _data_uri("claude.webp"))
+        _embed_assets(html)
+        .replace("{{CLAUDE_ICON}}", _data_uri("claude.webp"))
         .replace("{{CODEX_ICON}}", _data_uri("codex.webp"))
         .replace("{{CORE_SCRIPT}}", _load_core_script())
         .replace("{{I18N_BUNDLE}}", json.dumps(_load_i18n_bundle(), ensure_ascii=False))
@@ -57,13 +60,23 @@ def _load_panel_html(filename: str) -> str:
 
 @lru_cache(maxsize=1)
 def _load_core_script() -> str:
-    return Path(resolve_resource(CORE_SCRIPT_FILENAME)).read_text(encoding="utf-8")
+    return _embed_assets(Path(resolve_resource(CORE_SCRIPT_FILENAME)).read_text(encoding="utf-8"))
+
+
+def _embed_assets(source: str) -> str:
+    return re.sub(r"\{\{ASSET:([^{}]+)\}\}", lambda match: _encode_asset(match[1]), source)
 
 
 @lru_cache(maxsize=4)
 def _data_uri(asset_name: str) -> str:
+    return _encode_asset(asset_name)
+
+
+def _encode_asset(asset_name: str) -> str:
     path = Path(resolve_resource(asset_name))
-    mime = "image/png" if path.suffix.lower() == ".png" else "image/webp"
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(
+        path.suffix.lower(), "image/webp"
+    )
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{data}"
 
@@ -72,6 +85,9 @@ def _row_payload(row: QuotaRowState) -> dict[str, object]:
     from menubar.state import _format_percent
 
     percent = row.display_percent
+    empty_at = row.empty_at
+    if empty_at is None and row.empty_seconds is not None:
+        empty_at = round((time.time() + row.empty_seconds) / 600) * 600
     return {
         "percent": row.display_percent,
         "percentText": row.percent_text,
@@ -82,7 +98,11 @@ def _row_payload(row: QuotaRowState) -> dict[str, object]:
         ),
         "resetText": row.reset_text,
         "resetTextCompact": row.reset_text_compact or row.reset_text,
+        # Epoch seconds, or None when unknown; lets a panel react to an upcoming reset.
+        "resetsAt": row.resets_at,
         "warning": row.warning,
+        "emptyText": row.empty_text,
+        "emptyAt": empty_at,
         "available": row.available,
         "title": row.title,
     }
@@ -111,7 +131,7 @@ def _state_payload(
                 {
                     "name": name,
                     "tokens": tokens,
-                    "tokensText": _fmt_tokens(tokens),
+                    **_token_fields(tokens, state.language),
                     "costText": _fmt_cost(cost),
                 }
                 for name, tokens, cost in rows
@@ -161,9 +181,13 @@ def _state_payload(
         "footer": {
             "rate": state.rate_text,
             "status": state.status_text,
-            "today": _period_payload(state.today_total),
-            "yesterday": _period_payload(state.yesterday_total),
+            "today": _today_payload(state),
+            "yesterday": _period_payload(state.yesterday_total, state.language),
+            "totalsReady": state.totals_ready,
             "serviceAlerts": list(state.service_alerts),
+            "serviceAlertCards": list(state.service_alert_cards),
+            "serviceKnownCards": list(state.service_known_cards),
+            "serviceOperationalCards": list(state.service_operational_cards),
             "showInstall": state.show_install_button,
         },
     }
@@ -172,13 +196,45 @@ def _state_payload(
     return payload
 
 
-def _fmt_tokens(tokens: int) -> str:
-    return f"{tokens:,}"
+def _today_payload(state: PopoverState) -> dict[str, object]:
+    today = state.today_total
+    agy_tokens = state.today_share_agy_tokens
+    by_service = dict(state.today_by_service)
+    if agy_tokens and sum(by_service.values()) == today.tokens:
+        by_service["agy"] = by_service.get("agy", 0) + agy_tokens
+    return {
+        **_period_payload(today, state.language),
+        "day": today.day.isoformat() if today.day is not None else None,
+        "shareTokensCount": f"{today.tokens + agy_tokens:,}" if agy_tokens is not None else None,
+        "byService": [
+            {"card": card, "tokens": tokens, "tokensText": _compact_tokens(tokens)}
+            for card, tokens in by_service.items()
+            if tokens > 0
+        ],
+    }
+
+
+def _token_fields(tokens: int, language: str) -> dict[str, str]:
+    # Full count on purpose: users want the exact figure, never an abbreviation.
+    # Count and unit also travel apart so narrow panels can shrink just the unit.
+    count = f"{tokens:,}"
+    unit = _t(language, "panel_tokens_unit")
+    return {"tokensText": f"{count} {unit}", "tokensCount": count, "tokensUnit": unit}
 
 
 def _fmt_cost(cost: float | None) -> str:
     return "--" if cost is None else f"${cost:.2f}"
 
 
-def _period_payload(total: PeriodTotal) -> dict[str, str]:
-    return {"tokensText": _fmt_tokens(total.tokens), "costText": _fmt_cost(total.cost)}
+def _compact_tokens(tokens: int) -> str:
+    if tokens >= 999_950_000:
+        return f"{tokens / 1_000_000_000:.2f}B"
+    if tokens >= 999_950:
+        return f"{tokens / 1_000_000:.1f}M"
+    if tokens >= 1_000:
+        return f"{tokens / 1_000:.1f}K"
+    return str(tokens)
+
+
+def _period_payload(total: PeriodTotal, language: str) -> dict[str, str]:
+    return {**_token_fields(total.tokens, language), "costText": _fmt_cost(total.cost)}

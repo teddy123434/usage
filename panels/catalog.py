@@ -238,4 +238,48 @@ PANEL_SPECS: tuple[PanelSpec, ...] = (
         status_wrap_extra_height=30.0,
         service_alert_height=32.0,
     ),
+    # Reuse classic's measured values because the DOM structure is identical;
+    # remeasure if a future render shows clipping.
+    PanelSpec(
+        "maple",
+        "panel_maple",
+        "maple.html",
+        height=1324.0,
+        claude_card_height=192.0,
+        codex_card_height=192.0,
+        agy_card_height=192.0,
+        muse_card_height=192.0,
+        grok_card_height=128.0,
+        status_wrap_extra_height=30.0,
+        service_alert_height=32.0,
+    ),
+    # Classic's layout with cards 6px shorter, 6px gaps instead of 10px, and a 58px pals row.
+    PanelSpec(
+        "felt",
+        "panel_felt",
+        "felt.html",
+        height=1328.0,
+        claude_card_height=186.0,
+        codex_card_height=186.0,
+        agy_card_height=186.0,
+        muse_card_height=186.0,
+        grok_card_height=122.0,
+        status_wrap_extra_height=30.0,
+        service_alert_height=32.0,
+    ),
+    # Classic's card layout re-skinned; the scenery sits inside each card header, so classic's
+    # measurements carry over. The panel measures itself, so this is only the opening size.
+    PanelSpec(
+        "skyline",
+        "panel_skyline",
+        "skyline.html",
+        height=1324.0,
+        claude_card_height=192.0,
+        codex_card_height=192.0,
+        agy_card_height=192.0,
+        muse_card_height=192.0,
+        grok_card_height=128.0,
+        status_wrap_extra_height=30.0,
+        service_alert_height=32.0,
+    ),
 )

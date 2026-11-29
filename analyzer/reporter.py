@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from analyzer import claude_activity, persona_loader
 from analyzer import subscription
 from adapters import agy, claude, codex, grok, muse
 from adapters.types import AgentInfo, UsageEntry
+from usage_common.file_lock import LockTimeout, exclusive_file_lock
 from usage_common.pricing import calculate_cost, is_model_priced
 
 from .aggregator import aggregate_sessions
@@ -47,8 +49,9 @@ YEAR_LEDGER_PATH = YEAR_CACHE_PATH.with_name("year_ledger.json")
 YEAR_CACHE_TTL_SECONDS = 6 * 3600
 _YEAR_CACHE_SCHEMA = 11
 _YEAR_LEDGER_SCHEMA = 1
-_LEDGER_AGENT_VERSIONS: dict[str, int] = {"antigravity": 2}
+_LEDGER_AGENT_VERSIONS: dict[str, int] = usage_snapshot.AGENT_VERSIONS
 _year_ledger_lock = threading.RLock()
+_year_ledger_lock_depth = 0
 _YEAR_LEDGER_TRIM_BUFFER_DAYS = 60
 
 
@@ -102,6 +105,7 @@ class ProjectReportRow(TypedDict):
     cost_known: bool
     sessions: int
     pct: float
+    is_unattributed: NotRequired[bool]
 
 
 class ModelReportRow(TypedDict):
@@ -591,15 +595,39 @@ def _year_day_from_json(value: object) -> _YearDay | None:
     return day
 
 
-def _read_year_ledger() -> _YearLedger:
+@contextlib.contextmanager
+def _year_ledger_guard() -> Iterator[None]:
+    """Serialize year ledger read/merge/write across threads and processes."""
+    global _year_ledger_lock_depth
     with _year_ledger_lock:
-        ledger = _read_year_ledger_unlocked()
-        if ledger_legacy_backfill.backfill_days(ledger["days"]):
-            _write_year_ledger(ledger)
-        return ledger
+        if _year_ledger_lock_depth > 0:
+            _year_ledger_lock_depth += 1
+            try:
+                yield
+            finally:
+                _year_ledger_lock_depth -= 1
+            return
+        lock_path = YEAR_LEDGER_PATH.with_name(f"{YEAR_LEDGER_PATH.name}.lock")
+        with exclusive_file_lock(lock_path):
+            _year_ledger_lock_depth += 1
+            try:
+                yield
+            finally:
+                _year_ledger_lock_depth -= 1
 
 
-def _read_year_ledger_unlocked() -> _YearLedger:
+def _read_year_ledger() -> _YearLedger:
+    try:
+        with _year_ledger_guard():
+            ledger = _read_year_ledger_unlocked()
+            if ledger_legacy_backfill.backfill_days(ledger["days"]):
+                _write_year_ledger(ledger)
+            return ledger
+    except LockTimeout:
+        return _read_year_ledger_unlocked(quarantine_bad_file=False)
+
+
+def _read_year_ledger_unlocked(*, quarantine_bad_file: bool = True) -> _YearLedger:
     try:
         with YEAR_LEDGER_PATH.open(encoding="utf-8") as file:
             ledger = json.load(file)
@@ -610,11 +638,13 @@ def _read_year_ledger_unlocked() -> _YearLedger:
                 YEAR_LEDGER_PATH,
                 exc_info=True,
             )
-        cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger unreadable")
+        if quarantine_bad_file:
+            cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger unreadable")
         return _empty_year_ledger()
 
     if not isinstance(ledger, dict):
-        cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger schema unreadable")
+        if quarantine_bad_file:
+            cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger schema unreadable")
         return _empty_year_ledger()
     if ledger.get("schema_version") != _YEAR_LEDGER_SCHEMA:
         logger.warning(
@@ -625,7 +655,8 @@ def _read_year_ledger_unlocked() -> _YearLedger:
         )
     raw_days = ledger.get("days")
     if not isinstance(raw_days, dict):
-        cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger schema unreadable")
+        if quarantine_bad_file:
+            cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger schema unreadable")
         return _empty_year_ledger()
 
     days: dict[str, _YearDay] = {}
@@ -639,7 +670,7 @@ def _read_year_ledger_unlocked() -> _YearLedger:
         day = _year_day_from_json(raw_day)
         if day is not None:
             days[day_key] = day
-    if raw_days and not days:
+    if quarantine_bad_file and raw_days and not days:
         cache_quarantine.quarantine(YEAR_LEDGER_PATH, "year ledger days unparseable")
         return _empty_year_ledger()
     return {
@@ -703,32 +734,6 @@ def _aggregate_year_days(entries: list[UsageEntry]) -> dict[str, _YearDay]:
     return days
 
 
-def _should_replace_ledger_day(ledger_day: _YearDay, current_day: _YearDay) -> bool:
-    if current_day["total_tokens"] >= ledger_day["total_tokens"]:
-        return True
-    ledger_versions = ledger_day.get("agent_versions", {})
-    upgraded_agents = [
-        agent
-        for agent, version in _LEDGER_AGENT_VERSIONS.items()
-        if ledger_versions.get(agent, 0) < version
-    ]
-    if not upgraded_agents:
-        return False
-    if current_day["sessions"] < ledger_day["sessions"]:
-        return False
-    ledger_agents = ledger_day["agent_tokens"]
-    current_agents = current_day["agent_tokens"]
-    return any(
-        current_agents.get(agent, 0) > 0
-        and all(
-            current_agents.get(other, 0) >= tokens
-            for other, tokens in ledger_agents.items()
-            if other != agent
-        )
-        for agent in upgraded_agents
-    )
-
-
 def _with_current_agent_versions(day: _YearDay) -> _YearDay:
     return {
         "total_tokens": day["total_tokens"],
@@ -741,18 +746,34 @@ def _with_current_agent_versions(day: _YearDay) -> _YearDay:
     }
 
 
+def _merge_year_days(days: dict[str, _YearDay], current_days: dict[str, _YearDay]) -> bool:
+    snapshot_agent_tokens: dict[str, dict[str, int]] | None = None
+    lowered = False
+    for day_key, current_day in current_days.items():
+        ledger_day = days.get(day_key)
+        if ledger_day is None or current_day["total_tokens"] >= ledger_day["total_tokens"]:
+            days[day_key] = _with_current_agent_versions(current_day)
+        elif ledger_backfill.has_stale_agent_version(ledger_day):
+            # The ledger has no session IDs, so trust a matching current snapshot.
+            if snapshot_agent_tokens is None:
+                snapshot_agent_tokens = usage_snapshot.current_day_agent_tokens(
+                    usage_snapshot.read_snapshot()
+                )
+            if snapshot_agent_tokens.get(day_key) == current_day["agent_tokens"]:
+                days[day_key] = _with_current_agent_versions(current_day)
+                lowered = True
+    return lowered
+
+
 def _merge_year_ledger(
     current_days: dict[str, _YearDay],
     *,
     trim_before: date,
 ) -> _YearLedger:
-    with _year_ledger_lock:
+    with _year_ledger_guard():
         ledger = _read_year_ledger()
         days = ledger["days"]
-        for day_key, current_day in current_days.items():
-            ledger_day = days.get(day_key)
-            if ledger_day is None or _should_replace_ledger_day(ledger_day, current_day):
-                days[day_key] = _with_current_agent_versions(current_day)
+        lowered = _merge_year_days(days, current_days)
 
         ledger["days"] = {
             day_key: day
@@ -760,6 +781,10 @@ def _merge_year_ledger(
             if date.fromisoformat(day_key) >= trim_before
         }
         _write_year_ledger(ledger)
+        if lowered:
+            # The year cache still holds the old totals; drop it so the next read rebuilds.
+            with contextlib.suppress(OSError):
+                YEAR_CACHE_PATH.unlink(missing_ok=True)
         return ledger
 
 
@@ -872,10 +897,21 @@ def _build_year_output_from_ledger(
     }
 
 
-def build_year_data(agents: list[AgentInfo]) -> YearReportData:
-    today = datetime.now().astimezone().date()
+def _year_grid_bounds(today: date) -> tuple[date, date]:
     grid_end = today + timedelta(days=(5 - today.weekday()) % 7)
     grid_start = grid_end - timedelta(days=_YEAR_WEEKS * 7 - 1)
+    return grid_start, grid_end
+
+
+def build_year_data(agents: list[AgentInfo]) -> YearReportData:
+    data, _ = _build_year_data(agents)
+    return data
+
+
+def _build_year_data(agents: list[AgentInfo]) -> tuple[YearReportData, bool]:
+    """Return the year report and whether the ledger merge finished without a timeout."""
+    today = datetime.now().astimezone().date()
+    grid_start, grid_end = _year_grid_bounds(today)
     hours_back = ((today - grid_start).days + 2) * 24
 
     raw_entries: list[UsageEntry] = []
@@ -885,35 +921,72 @@ def build_year_data(agents: list[AgentInfo]) -> YearReportData:
     entries = [entry for entry in raw_entries if grid_start <= _entry_date(entry) <= today]
 
     current_days = _aggregate_year_days(entries)
-    ledger = _merge_year_ledger(
-        current_days,
-        trim_before=grid_start - timedelta(days=_YEAR_LEDGER_TRIM_BUFFER_DAYS),
-    )
-    return _build_year_output_from_ledger(
+    cacheable = True
+    try:
+        ledger = _merge_year_ledger(
+            current_days,
+            trim_before=grid_start - timedelta(days=_YEAR_LEDGER_TRIM_BUFFER_DAYS),
+        )
+    except LockTimeout:
+        ledger = _read_year_ledger_unlocked(quarantine_bad_file=False)
+        _merge_year_days(ledger["days"], current_days)
+        cacheable = False
+    data = _build_year_output_from_ledger(
         ledger,
         grid_start=grid_start,
         grid_end=grid_end,
         today=today,
     )
+    return data, cacheable
 
 
 def persist_year_entries(entries: list[UsageEntry], today: date) -> _YearLedger:
-    grid_end = today + timedelta(days=(5 - today.weekday()) % 7)
-    grid_start = grid_end - timedelta(days=_YEAR_WEEKS * 7 - 1)
+    grid_start, _ = _year_grid_bounds(today)
     return _merge_year_ledger(
         _aggregate_year_days(entries),
         trim_before=grid_start - timedelta(days=_YEAR_LEDGER_TRIM_BUFFER_DAYS),
     )
 
 
-def _load_year_data_cached(agents: list[AgentInfo]) -> YearReportData:
-    cached = _read_year_cache()
+def _load_year_data_cached(agents: list[AgentInfo], *, refresh: bool = False) -> YearReportData:
+    cached = None if refresh else _read_year_cache()
     if cached is not None:
         return _year_with_activity(cast(YearReportData, cached), claude_activity.activity_dates())
 
-    data = build_year_data(agents)
-    _write_year_cache(data)
+    data, cacheable = _build_year_data(agents)
+    if cacheable:
+        _write_year_cache(data)
     return data
+
+
+def _has_verified_year_recount(
+    snapshot: usage_snapshot.UsageSnapshot,
+    ledger_days: Mapping[str, _YearDay],
+    entries: Sequence[UsageEntry],
+    entry_dates: Mapping[int, date],
+    today: date,
+) -> bool:
+    """Check whether this report's live data can lower a stale year ledger day."""
+    grid_start, _ = _year_grid_bounds(today)
+    start_key, end_key = grid_start.isoformat(), today.isoformat()
+    stale_days = {
+        key
+        for key, day in ledger_days.items()
+        if start_key <= key <= end_key and ledger_backfill.has_stale_agent_version(day)
+    }
+    if not stale_days:
+        return False
+
+    verified_days = usage_snapshot.current_day_agent_tokens(snapshot)
+    live_days = {
+        entry_dates[id(entry)].isoformat()
+        for entry in entries
+        if not usage_snapshot.is_replayed_entry(entry)
+    }
+    return any(
+        sum(verified_days[key].values()) < ledger_days[key]["total_tokens"]
+        for key in stale_days & live_days & verified_days.keys()
+    )
 
 
 def _year_with_activity(data: YearReportData, dates: frozenset[date]) -> YearReportData:
@@ -1075,6 +1148,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     entry_dates = {id(entry): _entry_date(entry) for entry in raw_entries}
 
     ledger_days = _read_year_ledger()["days"]
+    activity_dates = claude_activity.activity_dates()
     if date_from is None:
         earliest_live = min(entry_dates.values()) if entry_dates else None
         earliest_snap = usage_snapshot.earliest_date()
@@ -1086,8 +1160,11 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             ),
             default=None,
         )
+        earliest_activity = min((day for day in activity_dates if day <= date_to), default=None)
         earliest_candidates = [
-            day for day in (earliest_live, earliest_snap, earliest_ledger) if day is not None
+            day
+            for day in (earliest_live, earliest_snap, earliest_ledger, earliest_activity)
+            if day is not None
         ]
         date_from = min(earliest_candidates) if earliest_candidates else date_to
 
@@ -1112,9 +1189,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     total_tokens = sum(entry.total_tokens for entry in entries)
     total_cost = 0.0
     session_ids = {entry.session_id for entry in real_entries}
-    claude_dates = frozenset(
-        day for day in claude_activity.activity_dates() if date_from <= day <= date_to
-    )
+    claude_dates = frozenset(day for day in activity_dates if date_from <= day <= date_to)
     active_dates = {
         entry_dates[id(entry)] for entry in entries if entry.total_tokens > 0
     } | claude_dates
@@ -1150,7 +1225,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             "messages": 0,
         }
     )
-    by_project_totals: dict[str, dict[str, Any]] = defaultdict(
+    by_project_totals: dict[tuple[str, bool], dict[str, Any]] = defaultdict(
         lambda: {"tokens": 0, "cost": 0.0, "cost_known": False, "sessions": set()}
     )
     by_model_totals: dict[str, dict[str, Any]] = defaultdict(lambda: {"tokens": 0, "cost": 0.0})
@@ -1187,7 +1262,11 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         agent_totals["cost"] += cost
         agent_totals["messages"] += entry.message_count
 
-        project = by_project_totals[entry.project or "unknown"]
+        project_name = entry.project or "unknown"
+        is_unattributed_ledger = (
+            ledger_backfill.is_ledger_entry(entry) and project_name == "unknown"
+        )
+        project = by_project_totals[(project_name, is_unattributed_ledger)]
         project["tokens"] += entry.total_tokens
         project["cost"] += cost
         project["cost_known"] = project["cost_known"] or is_model_priced(entry.model)
@@ -1246,17 +1325,21 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
     ]
     by_agent.sort(key=lambda item: item["tokens"], reverse=True)
 
-    by_project: list[ProjectReportRow] = [
-        {
-            "project": project,
-            "tokens": data["tokens"],
-            "cost": _round_cost(data["cost"]),
-            "cost_known": data["cost_known"],
-            "sessions": len(data["sessions"]),
-            "pct": _pct(data["tokens"], total_tokens),
+    by_project: list[ProjectReportRow] = []
+    for (project_name_key, is_unattributed_ledger), proj_data in by_project_totals.items():
+        row: ProjectReportRow = {
+            "project": project_name_key,
+            "tokens": proj_data["tokens"],
+            "cost": _round_cost(proj_data["cost"]),
+            "cost_known": proj_data["cost_known"],
+            "sessions": len(proj_data["sessions"]),
+            "pct": _pct(proj_data["tokens"], total_tokens),
         }
-        for project, data in by_project_totals.items()
-    ]
+        if is_unattributed_ledger:
+            row["is_unattributed"] = True
+        elif project_name_key == "unknown":
+            row["is_unattributed"] = False
+        by_project.append(row)
     by_project.sort(key=lambda item: item["tokens"], reverse=True)
 
     by_model: list[ModelReportRow] = [
@@ -1323,7 +1406,11 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
         cube_dimension_tokens["models"][cube_model_name] += row_tokens
         cube_dimension_tokens["projects"][cube_project_name] += row_tokens
 
-    cube_dates = sorted({day.isoformat() for day, *_rest in cube_totals})
+    cube_days = {day for day, *_rest in cube_totals}
+    if period == "all":
+        # The HTML date picker uses this date index for its range.
+        cube_days.update(claude_dates)
+    cube_dates = sorted(day.isoformat() for day in cube_days)
     cube_agent_ids = sorted(
         cube_dimension_tokens["agents"],
         key=lambda value: (-cube_dimension_tokens["agents"][value], value),
@@ -1446,8 +1533,11 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             }
         )
 
-    year_data = _load_year_data_cached(agents)
-    usage_snapshot.record_entries(real_entries, entry_dates=entry_dates)
+    snapshot = usage_snapshot.record_entries(real_entries, entry_dates=entry_dates)
+    year_data = _load_year_data_cached(
+        agents,
+        refresh=_has_verified_year_recount(snapshot, ledger_days, real_entries, entry_dates, today),
+    )
 
     return {
         "period": period,
@@ -1465,7 +1555,7 @@ def build_report_data(agents: list[AgentInfo], period: str = "month") -> ReportD
             "cost_usd": _round_cost(total_cost),
             "sessions": len(session_ids),
             # by_project 只留前 10 名，敘述句要報真實專案數就得另外帶
-            "projects": len(by_project_totals),
+            "projects": len({project for project, _ in by_project_totals}),
             "messages": sum(entry.message_count for entry in entries),
             "active_days": len(active_dates),
             "total_days": total_days,

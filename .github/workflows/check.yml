@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - run: uv python install 3.13
 
@@ -38,8 +38,8 @@ jobs:
       - name: Run bilingual doc parity check
         run: uv run python scripts/check_doc_parity.py
 
-      - name: Run site language pages check
-        run: uv run python scripts/build_site_pages.py --check
+      - name: Run legacy website redirects check
+        run: uv run python scripts/build_redirects.py --check
 
       - name: Run file size ceiling check
         run: uv run python scripts/check_file_size.py
@@ -55,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - run: uv python install 3.13
 
@@ -81,7 +81,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - run: uv python install 3.13
 

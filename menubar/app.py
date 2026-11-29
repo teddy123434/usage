@@ -93,6 +93,7 @@ from menubar.prefs import (
     _quota_notification_thresholds,
     _quota_notifications_enabled,
     _window_keeper_enabled,
+    visible_notification_events,
 )
 from menubar.state import (
     CLAUDE_COLOR as CLAUDE_COLOR,
@@ -159,6 +160,7 @@ from usage_common.app_version import current_version as _current_version
 from usage_common.i18n import _t
 from usage_common.prefs import _load_preferences, _save_preferences
 from usage_common.pricing import warm_up_pricing
+from usage_common.site_links import blog_url
 from usage_common.usage_lang import detect_lang
 
 __all__ = [
@@ -425,6 +427,10 @@ class AppDelegate(NSObject):
         )
         thread.start()
 
+    def reportIssue_(self, sender: Any) -> None:
+        self._mark_switch_menu_action()
+        menubar_actions.open_report_issue(self)
+
     def quitApp_(self, sender: Any) -> None:
         self._stop_poll_timer()
         NSApp.terminate_(sender)
@@ -457,10 +463,10 @@ class AppDelegate(NSObject):
         panel_id = str(sender.representedObject())
         self._set_active_panel_id(panel_id)
 
-    def toggleAiDaily_(self, sender: Any) -> None:
+    def openBlog_(self, sender: Any) -> None:
         self._mark_switch_menu_action()
         self._close_popover_after_menu()
-        webbrowser.open("https://aqua5230.github.io/ai-updates/")
+        webbrowser.open(blog_url(self.language))
 
     def toggleLaunchAtLogin_(self, sender: Any) -> None:
         menubar_actions.toggle_launch_at_login(self)
@@ -586,7 +592,7 @@ class AppDelegate(NSObject):
         return menubar_update.check_update_in_background(self)
 
     def _showUpdateAlert_(self, release: update_checker.ReleaseInfo) -> None:
-        menubar_update.show_update_alert(self, release, _make_alert())
+        menubar_update.show_update_alert(self, release)
 
     def _set_active_panel_id(self, panel_id: str) -> None:
         panel = panels.get_panel(panel_id)
@@ -740,6 +746,9 @@ class AppDelegate(NSObject):
                 False,
             )
             submitted = True
+        except Exception:
+            # Uncaught, it reaches only stderr, which an app bundle discards (#457).
+            logger.exception("Background refresh failed")
         finally:
             if not submitted:
                 self.performSelectorOnMainThread_withObject_waitUntilDone_(
@@ -847,8 +856,8 @@ class AppDelegate(NSObject):
                 menubar_notify.notification_channels(state),
                 menubar_notify.notification_scopes(state),
             )
-            for event in events:
-                if _quota_notifications_enabled() and not self.mock:
+            if _quota_notifications_enabled() and not self.mock:
+                for event in visible_notification_events(events):
                     self._send_quota_notification(event, state)
         except Exception:
             if os.environ.get("USAGE_DEBUG") == "1":

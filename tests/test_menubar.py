@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
@@ -20,9 +21,10 @@ import pytest
 
 import panels
 import quota.agy_window_keeper as agy_window_keeper
+import quota.notifications as notifications
 import quota.window_keeper as window_keeper
 from installer import session_hooks, statusline_settings
-from loaders import codex_loader, grok_loader, history_loader
+from loaders import agy_loader, codex_loader, grok_loader, history_loader
 from loaders.claude_usage import PollOutcome, PollState, UsageSnapshot
 from menubar import actions as menubar_actions
 from menubar import agy as menubar_agy
@@ -39,6 +41,7 @@ from menubar import title as menubar_title
 from menubar import update as menubar_update
 from panels import panel_window_state
 from quota.burn_rate import BurnRateTracker
+from updates.checker import ReleaseInfo
 from updates.gate import AutoCheckSchedule
 from usage_common.i18n import _t
 from usage_common.service_status import ServiceStatus
@@ -167,6 +170,8 @@ def _build_popover_state(
     outcome: PollOutcome,
     codex_rows: tuple[menubar_state.QuotaRowState, menubar_state.QuotaRowState],
     service_statuses: tuple[ServiceStatus, ...] = (),
+    *,
+    history_error: menubar_state.HistoryLoadErrorState | None = None,
 ) -> menubar_state.PopoverState:
     hide_claude = menubar._hide_claude_enabled()
     return menubar_state.build_popover_state(
@@ -200,6 +205,7 @@ def _build_popover_state(
         codex_stale=None,
         agy_stale=None,
         grok_stale=None,
+        history_error=history_error,
         service_statuses=service_statuses,
     )
 
@@ -428,6 +434,9 @@ def test_quota_row_uses_burn_warning_when_forecast_exceeds_risk_threshold() -> N
     assert row.warning is True
     assert row.reset_text == "⚠ 照目前速度 18分鐘後用完 · 重置 51分鐘"
     assert row.reset_text_compact == "⚠ 18分鐘後用完"
+    assert row.empty_text == "18分鐘"
+    assert row.empty_seconds == 18 * 60
+    assert row.empty_at == 1800
 
 
 def test_quota_row_keeps_reset_text_when_forecast_is_not_before_reset() -> None:
@@ -444,6 +453,8 @@ def test_quota_row_keeps_reset_text_when_forecast_is_not_before_reset() -> None:
     assert row.warning is False
     assert row.reset_text == "重置 18分鐘"
     assert row.reset_text_compact == ""
+    assert row.empty_text is None
+    assert row.empty_seconds is None
 
 
 def test_quota_row_keeps_reset_text_when_forecast_exceeds_warning_max() -> None:
@@ -511,6 +522,8 @@ def test_weekly_quota_row_warns_when_both_speeds_predict_exhaustion() -> None:
 
     assert row.warning is True
     assert "照目前速度 23小時 45分鐘後用完" in row.reset_text
+    assert row.empty_text == "23小時 45分鐘"
+    assert row.empty_seconds == 23 * 3_600 + 45 * 60
 
 
 def test_weekly_quota_row_omits_pace_for_invalid_time_or_small_delta() -> None:
@@ -683,6 +696,8 @@ def test_empty_state() -> None:
     assert state.projects_all == []
     assert state.show_install_button is False
     assert state.yesterday_total == menubar_state.PeriodTotal()
+    assert state.totals_ready is False
+    assert state.service_known_cards == ()
 
 
 @pytest.mark.parametrize("quota_enabled", [True, False])
@@ -719,10 +734,10 @@ def test_switch_panel_menu_contains_update_items(
     # The auto-update row is gone — update checks just stay on by default.
     assert "Automatically Check for Updates" not in main_titles
     assert "Usage Alert Notifications" in main_titles
-    daily_item = next(item for item in main_menu.items if item.title == "AI Update Daily")
-    assert daily_item.action == "toggleAiDaily:"
-    assert daily_item.representedObject() is None
-    assert daily_item.state == 0
+    assert "AI Update Daily" not in main_titles
+    blog_item = main_menu.items[0]
+    assert blog_item.title == "Blog"
+    assert blog_item.action == "openBlog:"
 
     # Panel themes are collapsed into a submenu, not listed inline on the main menu.
     assert "Default" not in main_titles
@@ -764,10 +779,13 @@ def test_switch_panel_menu_contains_update_items(
         _t("en", "terse_mode_menu"),
         "---",
         "Claude Code",
+        "---",
+        _t("en", "report_issue"),
     ]
     assert settings[1].submenu is notification_submenu
     assert settings[1].state == 1
     assert settings[7].submenu is claude_submenu
+    assert settings[9].action == "reportIssue:"
     assert [item.title for item in claude_submenu.items] == [
         "Sync quota via status line",
         "Side pane",
@@ -1086,6 +1104,58 @@ def test_clear_stale_update_cache_keeps_pending_update(
     assert saved == []
 
 
+@pytest.mark.parametrize("code", [1000, 1001, 1002])
+def test_update_alert_choices(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    recorded: list[tuple[str, str, list[str], Any, int | None]] = []
+
+    def fake_present(
+        title: str,
+        body: str,
+        buttons: Any,
+        on_choice: Any = None,
+        cancel: int | None = None,
+    ) -> None:
+        recorded.append((title, body, list(buttons), on_choice, cancel))
+
+    prefs: dict[str, Any] = {}
+    save_calls = 0
+
+    def save(data: dict[str, Any]) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        prefs.clear()
+        prefs.update(data)
+
+    opened: list[str] = []
+    monkeypatch.setattr("menubar.notice_panel.present", fake_present)
+    monkeypatch.setattr(menubar_update, "_load_preferences", lambda: dict(prefs))
+    monkeypatch.setattr(menubar_update, "_save_preferences", save)
+    monkeypatch.setattr("menubar.update.webbrowser.open", opened.append)
+
+    release = ReleaseInfo("0.99.0", "https://example.test/releases/v0.99.0", "Notes")
+    app = cast(Any, SimpleNamespace(language="en"))
+    menubar_update.show_update_alert(app, release)
+
+    assert len(recorded) == 1
+    _title, _body, buttons, on_choice, cancel = recorded[0]
+    assert len(buttons) == 3
+    assert cancel == 1001
+
+    on_choice(code)
+    if code == 1000:
+        assert opened == [release.html_url]
+        assert save_calls == 0
+        assert prefs == {}
+    elif code == 1001:
+        assert opened == []
+        assert save_calls == 1
+        assert isinstance(prefs.get("update_dismissed_at"), float)
+    else:
+        assert opened == []
+        assert save_calls == 1
+        assert prefs.get("update_skipped_version") == release.version
+
+
 def test_statusline_enabled_detects_usage_hook(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1192,37 +1262,29 @@ def test_forwarder_prompt_keep_sets_ack_once(
     )
     monkeypatch.setattr(setup_hook, "_claude_settings_path", lambda: settings)
     calls = {"alerts": 0, "setup": 0}
+    recorded: list[tuple[str, str, list[str], Any, int | None]] = []
 
-    class FakeAlert:
-        @classmethod
-        def alloc(cls) -> type[FakeAlert]:
-            return cls
-
-        @classmethod
-        def init(cls) -> FakeAlert:
-            return cls()
-
-        def setMessageText_(self, value: str) -> None:
-            return None
-
-        def setInformativeText_(self, value: str) -> None:
-            return None
-
-        def addButtonWithTitle_(self, value: str) -> None:
-            return None
-
-        def setIcon_(self, value: object) -> None:
-            return None
-
-        def runModal(self) -> int:
-            calls["alerts"] += 1
-            return 1001
+    def fake_present(
+        title: str,
+        body: str,
+        buttons: Any,
+        on_choice: Any = None,
+        cancel: int | None = None,
+    ) -> None:
+        calls["alerts"] += 1
+        recorded.append((title, body, list(buttons), on_choice, cancel))
+        if on_choice is not None:
+            on_choice(1001)
 
     def fake_setup(*, force_forwarder: bool = False) -> int:
         calls["setup"] += 1
         return 0
 
-    monkeypatch.setattr(menubar_chrome, "NSAlert", FakeAlert)
+    monkeypatch.setattr("menubar.notice_panel.present", fake_present)
+    monkeypatch.setattr(
+        "PyObjCTools.AppHelper.callAfter",
+        lambda func, *args, **kwargs: func(*args, **kwargs),
+    )
     monkeypatch.setattr(setup_hook, "setup", fake_setup)
 
     menubar.show_forwarder_mode_prompt_if_needed(language="en")
@@ -1230,6 +1292,7 @@ def test_forwarder_prompt_keep_sets_ack_once(
     data = json.loads(settings.read_text(encoding="utf-8"))
 
     assert calls == {"alerts": 1, "setup": 0}
+    assert len(recorded) == 1
     assert data["usage"]["forwarderModePromptDismissed"] is True
 
 
@@ -1248,41 +1311,34 @@ def test_forwarder_prompt_enable_calls_forwarder_setup(
     )
     monkeypatch.setattr(setup_hook, "_claude_settings_path", lambda: settings)
     calls: list[bool] = []
+    recorded: list[tuple[str, str, list[str], Any, int | None]] = []
 
-    class FakeAlert:
-        @classmethod
-        def alloc(cls) -> type[FakeAlert]:
-            return cls
-
-        @classmethod
-        def init(cls) -> FakeAlert:
-            return cls()
-
-        def setMessageText_(self, value: str) -> None:
-            return None
-
-        def setInformativeText_(self, value: str) -> None:
-            return None
-
-        def addButtonWithTitle_(self, value: str) -> None:
-            return None
-
-        def setIcon_(self, value: object) -> None:
-            return None
-
-        def runModal(self) -> int:
-            return 1000
+    def fake_present(
+        title: str,
+        body: str,
+        buttons: Any,
+        on_choice: Any = None,
+        cancel: int | None = None,
+    ) -> None:
+        recorded.append((title, body, list(buttons), on_choice, cancel))
+        if on_choice is not None:
+            on_choice(1000)
 
     def fake_setup(*, force_forwarder: bool = False) -> int:
         calls.append(force_forwarder)
         return 0
 
-    monkeypatch.setattr(menubar_chrome, "NSAlert", FakeAlert)
+    monkeypatch.setattr("menubar.notice_panel.present", fake_present)
+    monkeypatch.setattr(
+        "PyObjCTools.AppHelper.callAfter",
+        lambda func, *args, **kwargs: func(*args, **kwargs),
+    )
     monkeypatch.setattr(setup_hook, "setup", fake_setup)
 
     menubar.show_forwarder_mode_prompt_if_needed(language="en")
     data = json.loads(settings.read_text(encoding="utf-8"))
 
+    assert len(recorded) == 1
     assert calls == [True]
     assert data["usage"]["forwarderModePromptDismissed"] is True
 
@@ -2585,6 +2641,30 @@ def test_refresh_error_preserves_codex_quota(monkeypatch: pytest.MonkeyPatch) ->
     ]
 
 
+def test_refresh_worker_logs_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[str] = []
+
+    def fail(app: object) -> object:
+        raise RuntimeError("source exploded")
+
+    monkeypatch.setattr("menubar.refresh.load_sources", fail)
+
+    class Delegate:
+        def performSelectorOnMainThread_withObject_waitUntilDone_(
+            self, selector: str, result: object, wait: bool
+        ) -> None:
+            calls.append(selector)
+
+    with caplog.at_level(logging.ERROR, logger="menubar.app"):
+        menubar.AppDelegate._refresh_in_background(cast(Any, Delegate()))
+
+    assert calls == ["_clearRefreshInFlight:"]
+    assert "Background refresh failed" in caplog.text
+    assert "source exploded" in caplog.text
+
+
 def test_refresh_error_preserves_project_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}
     session = menubar_state.QuotaRowState(
@@ -2673,11 +2753,16 @@ def test_refresh_error_preserves_project_usage(monkeypatch: pytest.MonkeyPatch) 
     assert state.projects_30d == [("Eric-Tools", 165, 0.01)]
     assert state.projects_all == [("Eric-Tools", 165, 0.01)]
     assert state.today_total.tokens == 165
+    assert state.today_by_service == (("codex", 165),)
 
 
+@pytest.mark.parametrize("agy_only", [False, True])
 def test_refresh_success_builds_popover_state_and_pings_window_keeper(
     monkeypatch: pytest.MonkeyPatch,
+    agy_only: bool,
 ) -> None:
+    from panels.payload import _state_payload
+
     session = menubar_state.QuotaRowState(
         title="Session",
         percent=18.5,
@@ -2707,6 +2792,12 @@ def test_refresh_success_builds_popover_state_and_pings_window_keeper(
             project="Eric-Tools",
         )
     ]
+    now = entries[0].timestamp
+    agy_entries = [
+        agy_loader.AgyUsageEntry(now, "claude-sonnet", 4500, 200, 200, 100, "one", "agy"),
+        agy_loader.AgyUsageEntry(now - timedelta(days=1), "gemini", 900, 0, 0, 0, "two", "agy"),
+    ]
+    monkeypatch.setattr(agy_loader, "load_entries", lambda **kwargs: agy_entries)
     pings: list[tuple[float, int | None, str, bool]] = []
     monkeypatch.setattr(menubar_refresh, "_hide_claude_enabled", lambda: False)
     monkeypatch.setattr(menubar_refresh, "_hide_codex_enabled", lambda: False)
@@ -2743,7 +2834,7 @@ def test_refresh_success_builds_popover_state_and_pings_window_keeper(
             self, *, scan: menubar_state.HistorySourceScan | None = None
         ) -> list[history_loader.UsageEntry]:
             assert scan is None
-            return entries
+            return [] if agy_only else entries
 
         def _statusline_setup_available(self) -> bool:
             return False
@@ -2786,7 +2877,17 @@ def test_refresh_success_builds_popover_state_and_pings_window_keeper(
     assert isinstance(state, menubar_state.PopoverState)
     assert state.claude_session.percent == 12.0
     assert state.codex_session == session
-    assert state.projects == [("Eric-Tools", 165, 0.01)]
+    assert state.projects == ([] if agy_only else [("Eric-Tools", 165, 0.01)])
+    assert state.today_total.tokens == (0 if agy_only else 165)
+    assert state.yesterday_total.tokens == 0
+    today = result["state"].today_total.day
+    assert today == now.astimezone().date()
+    payload = cast(dict[str, Any], _state_payload(state)["footer"])["today"]
+    assert payload["day"] == today.isoformat()
+    assert payload["shareTokensCount"] == ("5,000" if agy_only else "5,165")
+    assert {row["card"]: row["tokens"] for row in payload["byService"]} == (
+        {"agy": 5000} if agy_only else {"codex": 165, "agy": 5000}
+    )
     assert result["codex_5h_pct"] == 18.5
     assert result["codex_model"] == "gpt-test"
     assert state.hide_grok is True
@@ -2905,20 +3006,29 @@ def test_switching_visible_panel_reuses_popover(monkeypatch: pytest.MonkeyPatch)
     assert delegate.popover.shown == 0
 
 
-def test_daily_link_closes_popover_then_opens_browser(
+@pytest.mark.parametrize(
+    ("action", "url"),
+    [
+        ("openBlog_", "https://getusage.app/zh-TW/blog/"),
+    ],
+)
+def test_menu_link_closes_popover_then_opens_browser(
     monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    url: str,
 ) -> None:
     events: list[str] = []
     delegate = menubar.AppDelegate.alloc().initWithMock_interval_(True, 60)
+    delegate.language = "zh-CN"
     delegate.popover = SimpleNamespace(
         isVisible=lambda: True,
         close=lambda: events.append("close"),
     )
     monkeypatch.setattr("menubar.app.webbrowser.open", lambda url: events.append(url))
 
-    menubar.AppDelegate.toggleAiDaily_(delegate, object())
+    getattr(delegate, action)(object())
 
-    assert events == ["close", "https://aqua5230.github.io/ai-updates/"]
+    assert events == ["close", url]
     assert delegate._switch_menu_action_taken is True
 
 
@@ -3019,6 +3129,70 @@ def test_codex_rows_free_plan_labels_window_as_monthly(
     assert rows[1].available is False
 
 
+def test_codex_rows_show_expired_windows_as_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    state_delegate: menubar.AppDelegate,
+) -> None:
+    delegate = state_delegate
+    delegate.language = "en"
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
+    # codex_loader reports a window past its reset as 0% with no reset time.
+    monkeypatch.setattr(
+        codex_loader,
+        "load_rate_limits",
+        lambda: codex_loader.CodexRateLimits(
+            five_hour_pct=0.0,
+            five_hour_resets_at=None,
+            seven_day_pct=0.0,
+            seven_day_resets_at=None,
+            five_hour_window_minutes=300.0,
+            seven_day_window_minutes=10080.0,
+            model="gpt-5",
+            updated_at="2026-06-23T15:16:48+00:00",
+        ),
+    )
+
+    rows, _codex_5h_pct, _model, _stale, _credits = _codex_rows(delegate)
+
+    for row in rows:
+        assert row.available is True
+        assert row.reset_done is True
+        assert row.display_percent == 0.0
+        assert row.percent_text == _t("en", "percent_used", value="0")
+        assert row.reset_text == _t("en", "reset_done")
+    assert notifications.quota_reading(rows[0]) == (None, True)
+
+
+def test_codex_rows_keep_unknown_nonzero_window_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    state_delegate: menubar.AppDelegate,
+) -> None:
+    delegate = state_delegate
+    delegate.language = "en"
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(
+        codex_loader,
+        "load_rate_limits",
+        lambda: codex_loader.CodexRateLimits(
+            five_hour_pct=40.0,
+            five_hour_resets_at=None,
+            seven_day_pct=12.0,
+            seven_day_resets_at=1_700_100_000.0,
+            five_hour_window_minutes=300.0,
+            seven_day_window_minutes=10080.0,
+            model="gpt-5",
+            updated_at="2026-06-23T15:16:48+00:00",
+        ),
+    )
+
+    rows, _codex_5h_pct, _model, _stale, _credits = _codex_rows(delegate)
+
+    # Only the loader's expired-window marker (0% with no reset) reads as reset.
+    assert rows[0].available is False
+    assert rows[0].reset_done is False
+    assert rows[1].reset_done is False
+
+
 def test_state_from_outcome_keeps_reset_when_burn_rate_is_not_positive(
     monkeypatch: pytest.MonkeyPatch,
     state_delegate: menubar.AppDelegate,
@@ -3067,16 +3241,80 @@ def test_state_from_outcome_translates_awaiting_rate_limits_message(
     assert state.status_text == "狀態：請對 Claude Code 發送一句訊息以同步配額"
 
 
-def test_popover_state_has_no_service_alerts_without_status(
+def test_popover_state_only_knows_services_with_a_status(
+    monkeypatch: pytest.MonkeyPatch,
     state_delegate: menubar.AppDelegate,
+) -> None:
+    monkeypatch.setattr(menubar, "_hide_claude_enabled", lambda: False)
+    monkeypatch.setattr(menubar, "_hide_codex_enabled", lambda: False)
+    state = _build_popover_state(
+        state_delegate,
+        PollOutcome(state=PollState.LOADING),
+        _codex_rows(state_delegate)[0],
+        (
+            ServiceStatus("Claude", False, "unknown", "", "fetched"),
+            ServiceStatus("Codex", False, "operational", "", "fetched"),
+        ),
+    )
+
+    assert state.service_alerts == ()
+    assert state.service_alert_cards == ()
+    assert state.service_known_cards == ("codex",)
+    assert state.service_operational_cards == ("codex",)
+
+
+def test_popover_state_excludes_suppressed_degraded_service_from_operational_cards(
+    monkeypatch: pytest.MonkeyPatch, state_delegate: menubar.AppDelegate
+) -> None:
+    monkeypatch.setattr(menubar, "_hide_claude_enabled", lambda: False)
+    monkeypatch.setattr(menubar, "_hide_codex_enabled", lambda: False)
+    state = _build_popover_state(
+        state_delegate,
+        PollOutcome(state=PollState.LOADING),
+        _codex_rows(state_delegate)[0],
+        (
+            ServiceStatus("Claude", False, "degraded_performance", "suppressed", "cache"),
+            ServiceStatus("Codex", False, "operational", "", "fetched"),
+        ),
+    )
+
+    assert state.service_alerts == ()
+    assert state.service_alert_cards == ()
+    assert state.service_known_cards == ("claude", "codex")
+    assert state.service_operational_cards == ("codex",)
+
+
+def test_popover_state_excludes_hidden_operational_service_from_operational_cards(
+    monkeypatch: pytest.MonkeyPatch, state_delegate: menubar.AppDelegate
+) -> None:
+    monkeypatch.setattr(menubar, "_hide_claude_enabled", lambda: True)
+    monkeypatch.setattr(menubar, "_hide_codex_enabled", lambda: False)
+    state = _build_popover_state(
+        state_delegate,
+        PollOutcome(state=PollState.LOADING),
+        _codex_rows(state_delegate)[0],
+        (
+            ServiceStatus("Claude", False, "operational", "", "fetched"),
+            ServiceStatus("Codex", False, "operational", "", "fetched"),
+        ),
+    )
+
+    assert state.service_operational_cards == ("codex",)
+
+
+@pytest.mark.parametrize("history_error", [None, {"reasonText": "Can't read history"}])
+def test_popover_state_marks_totals_ready_only_without_history_error(
+    state_delegate: menubar.AppDelegate,
+    history_error: menubar_state.HistoryLoadErrorState | None,
 ) -> None:
     state = _build_popover_state(
         state_delegate,
         PollOutcome(state=PollState.LOADING),
         _codex_rows(state_delegate)[0],
+        history_error=history_error,
     )
 
-    assert state.service_alerts == ()
+    assert state.totals_ready is (history_error is None)
 
 
 def test_popover_state_translates_multiple_service_alerts(
@@ -3109,6 +3347,8 @@ def test_popover_state_translates_multiple_service_alerts(
         "⚠ Claude service issue: Degraded performance",
         "⚠ Codex service issue: Partial outage",
     )
+    assert state.service_alert_cards == ("claude", "codex")
+    assert state.service_known_cards == ("claude", "codex")
 
 
 def test_popover_state_hides_service_alert_for_hidden_tool(
@@ -3129,6 +3369,8 @@ def test_popover_state_hides_service_alert_for_hidden_tool(
     )
 
     assert state.service_alerts == ("⚠ Codex service issue: Major outage",)
+    assert state.service_alert_cards == ("codex",)
+    assert state.service_known_cards == ("codex",)
 
 
 def test_state_from_outcome_translates_hook_broken_message(
@@ -3630,6 +3872,20 @@ def test_agy_projection_shows_recovery_countdown_and_short_poll(
     assert menubar_title.menubar_poll_interval(app, state) == 60
 
 
+@pytest.mark.parametrize(("weekly_pct", "expected"), [(42.0, "42%"), (None, "--")])
+def test_menubar_claude_weekly_only_plan_shows_the_weekly_quota(
+    monkeypatch: pytest.MonkeyPatch, weekly_pct: float | None, expected: str
+) -> None:
+    # Weekly-only plans have no 5-hour window; show the weekly row as Codex does.
+    monkeypatch.setattr(menubar, "_load_preferences", lambda: {})
+    state = menubar._empty_state()
+    state.hide_codex = True
+    state.claude_session.percent = None
+    state.claude_weekly.percent = weekly_pct
+    app = cast(Any, SimpleNamespace(codex_5h_pct=None))
+    assert [text for _icon, text in menubar_title._menubar_items(app, state, 1000000)] == [expected]
+
+
 def test_menubar_countdown_ranks_as_full_and_preserves_codex_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3671,10 +3927,14 @@ def test_forwarder_prompt_skips_invalid_settings(
     monkeypatch.setattr(setup_hook, "_claude_settings_path", lambda: settings)
     monkeypatch.setenv("USAGE_DEBUG", debug)
 
-    def unexpected_alert() -> None:
+    def unexpected_present(*args: Any, **kwargs: Any) -> None:
         pytest.fail("invalid settings must skip the prompt")
 
-    monkeypatch.setattr(menubar_actions, "_make_alert", unexpected_alert)
+    monkeypatch.setattr("menubar.notice_panel.present", unexpected_present)
+    monkeypatch.setattr(
+        "PyObjCTools.AppHelper.callAfter",
+        lambda func, *args, **kwargs: func(*args, **kwargs),
+    )
     menubar_actions.show_forwarder_mode_prompt_if_needed("en")
 
     assert settings.read_text() == content
@@ -3725,22 +3985,36 @@ def test_forwarder_prompt_survives_settings_corrupted_during_alert(
     monkeypatch.setattr(setup_hook, "_migrate_from_legacy_usage", lambda: None)
     monkeypatch.setenv("USAGE_DEBUG", "1")
 
-    def show_alert() -> int:
-        settings.write_text("{broken JSON")
-        return result
+    recorded: list[tuple[str, str, list[str], Any, int | None]] = []
+    dismissed_before_corrupt: list[bool] = []
 
-    alert = SimpleNamespace(
-        setMessageText_=lambda text: None,
-        setInformativeText_=lambda text: None,
-        addButtonWithTitle_=lambda text: None,
-        runModal=show_alert,
+    def fake_present(
+        title: str,
+        body: str,
+        buttons: Any,
+        on_choice: Any = None,
+        cancel: int | None = None,
+    ) -> None:
+        recorded.append((title, body, list(buttons), on_choice, cancel))
+        before = json.loads(settings.read_text(encoding="utf-8"))
+        dismissed_before_corrupt.append(
+            before.get(setup_hook.BACKUP_KEY, {}).get("forwarderModePromptDismissed") is True
+        )
+        settings.write_text("{broken JSON")
+        if on_choice is not None:
+            on_choice(result)
+
+    monkeypatch.setattr("menubar.notice_panel.present", fake_present)
+    monkeypatch.setattr(
+        "PyObjCTools.AppHelper.callAfter",
+        lambda func, *args, **kwargs: func(*args, **kwargs),
     )
-    monkeypatch.setattr(menubar_actions, "_make_alert", lambda: alert)
 
     menubar_actions.show_forwarder_mode_prompt_if_needed("en")
 
+    assert len(recorded) == 1
+    assert dismissed_before_corrupt == [True]
     assert settings.read_text() == "{broken JSON"
-    assert "forwarder prompt dismissal failed" in caplog.text
     assert ("forwarder setup failed" in caplog.text) == (result == 1000)
 
 
@@ -3876,8 +4150,11 @@ def test_install_hook_also_sets_up_agy_and_grok_status_lines(
     monkeypatch.setattr(
         statusline_settings, "_sync_grok_statusline", lambda enable: calls.append(f"grok:{enable}")
     )
+    monkeypatch.setattr(
+        statusline_settings, "_sync_codex_provider", lambda enable: calls.append(f"codex:{enable}")
+    )
     menubar_actions.install_hook_in_background(delegate)
-    assert calls == (["migrate", "agy:True", "grok:True"] if code == 0 else [])
+    assert calls == (["migrate", "agy:True", "grok:True", "codex:True"] if code == 0 else [])
     assert results[0][0] == "_finishHookInstall:"
     assert results[0][1]["success"] is (code == 0)
 

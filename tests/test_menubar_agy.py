@@ -409,6 +409,8 @@ def test_project_quota_warns_when_session_will_empty_before_reset() -> None:
     assert projection is not None
     assert projection.session.warning is True
     assert projection.session.reset_text == ("⚠ At this pace, empty in 6m · resets in 1h 30m")
+    assert projection.session.empty_text == "6m"
+    assert projection.session.empty_seconds == 375
 
 
 def test_weekly_window_row_keeps_reset_text_when_whole_window_blocks_warning() -> None:
@@ -428,6 +430,8 @@ def test_weekly_window_row_keeps_reset_text_when_whole_window_blocks_warning() -
 
     assert row.warning is False
     assert row.reset_text == "重置 3天 1小時"
+    assert row.empty_text is None
+    assert row.empty_seconds is None
 
 
 def test_project_quota_deduplicates_identical_snapshot_timestamps() -> None:
@@ -560,6 +564,8 @@ def test_project_quota_warns_for_weekly_window_after_thirty_minute_span() -> Non
 
     assert projection is not None
     assert projection.weekly.warning is True
+    assert projection.weekly.empty_text is not None
+    assert projection.weekly.empty_seconds is not None
 
 
 @pytest.mark.parametrize(
@@ -691,3 +697,43 @@ def test_missing_gemini_fallback_prefers_claude_over_argon() -> None:
     projection = menubar_agy.project_quota(quota, "en", now=1_767_225_600.0)
     assert projection is not None
     assert projection.group_name == "CLAUDE AND GPT MODELS"
+
+
+def test_project_quota_restarts_burn_rate_when_preferred_group_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(menubar_agy, "auth_expired", lambda: False)
+    monkeypatch.setattr(menubar_agy, "_tracked_group", None)
+    trackers = _burn_rate_trackers()
+    started_at = datetime(2026, 11, 24, 6, tzinfo=UTC)
+    gemini = AgyQuotaGroup(
+        "GEMINI MODELS",
+        ["Gemini Flash"],
+        AgyQuotaWindow(45.0, "4d", 5760),
+        AgyQuotaWindow(85.0, "2h", 120),
+    )
+    argon = AgyQuotaGroup(
+        "GEMINI 4 ARGON", ["Gemini 4 Argon"], AgyQuotaWindow(90.0, "4d", 5760), None
+    )
+    for index in range(6):
+        fetched_at = started_at + timedelta(minutes=5 * index)
+        menubar_agy.project_quota(
+            AgyQuotaResult([gemini, argon], fetched_at.isoformat()),
+            "en",
+            now=fetched_at.timestamp(),
+            burn_rate_trackers=trackers,
+            group_preference="argon",
+        )
+    merged_at = started_at + timedelta(minutes=30)
+
+    projection = menubar_agy.project_quota(
+        AgyQuotaResult([gemini], merged_at.isoformat()),
+        "en",
+        now=merged_at.timestamp(),
+        burn_rate_trackers=trackers,
+        group_preference="argon",
+    )
+
+    assert projection is not None
+    assert projection.group_name == "GEMINI MODELS"
+    assert projection.weekly.warning is False

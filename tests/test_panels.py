@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -30,6 +31,8 @@ CARD_PANEL_FILENAMES = (
     "classic.html",
     "cloud_observation.html",
     "lepidoptera.html",
+    "maple.html",
+    "felt.html",
     "matrix.html",
     "migration.html",
     "sketchbook.html",
@@ -38,6 +41,7 @@ CARD_PANEL_FILENAMES = (
     "origami.html",
     "prism_arcade.html",
     "stained_glass.html",
+    "skyline.html",
     "win95.html",
 )
 
@@ -77,6 +81,9 @@ def test_registered_panel_ids_are_unique() -> None:
         "lepidoptera",
         "world_cup",
         "catppuccin",
+        "maple",
+        "felt",
+        "skyline",
     )
     assert len(ids) == len(set(ids))
 
@@ -101,6 +108,9 @@ def test_registered_panel_i18n_keys() -> None:
         "panel_lepidoptera",
         "panel_world_cup",
         "panel_catppuccin",
+        "panel_maple",
+        "panel_felt",
+        "panel_skyline",
     ]
 
 
@@ -150,7 +160,11 @@ def test_html_panels_place_analyze_in_project_header() -> None:
         assert 'data-action="toggle-statusline"' not in html, panel_path.name
         assert html.count('data-action="analyze"') == 1, panel_path.name
         assert "data-cli-panel" not in html
-        assert "localStorage" not in html
+        storage_scope = html
+        if panel_path.name == "felt.html":
+            # Felt pals keep their daily speech dates locally.
+            storage_scope = re.sub(r"// Felt pals\.[\s\S]*?(?=</script>)", "", html, count=1)
+        assert "localStorage" not in storage_scope, panel_path.name
         assert "renderCliStatus" not in html
         assert "cli-status" not in html
         assert 'class="action" data-action="analyze"' not in html
@@ -303,6 +317,32 @@ def test_next_panel_eviction_id_skips_active_and_pending_panels() -> None:
     assert next_panel_eviction_id(panel_ids, "matrix", {"classic", "win95"}) is None
 
 
+def test_felt_panel_assets_are_embedded() -> None:
+    from panels.payload import _load_panel_html, resolve_resource
+
+    source = Path(resolve_resource("panels/felt.html")).read_text(encoding="utf-8")
+    paths = set(re.findall(r"\{\{ASSET:([^{}]+)\}\}", source)) - {"..."}
+    assert paths
+    for path in paths:
+        assert Path(resolve_resource(path)).is_file(), path
+    assert "{{ASSET:" not in _load_panel_html("felt.html")
+
+
+def test_load_panel_html_raises_for_missing_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from panels import payload
+
+    (tmp_path / "panels").mkdir()
+    (tmp_path / "panels" / "missing_asset.html").write_text(
+        "{{ASSET:missing.webp}}", encoding="utf-8"
+    )
+    monkeypatch.setattr(payload, "resolve_resource", lambda name: str(tmp_path / name))
+
+    with pytest.raises(FileNotFoundError, match=r"missing\.webp"):
+        payload._load_panel_html("missing_asset.html")
+
+
 def test_load_panel_html_caches_assembled_markup(monkeypatch: pytest.MonkeyPatch) -> None:
     import panels.payload as payload
 
@@ -399,6 +439,7 @@ def test_build_view_injects_content_height_script_when_enabled(
 
         def loadHTMLString_baseURL_(self, html: str, base_url: object | None) -> None:
             self.loaded_html = html
+            self.base_url = base_url
 
         def performSelector_withObject_afterDelay_(
             self,
@@ -445,6 +486,8 @@ def test_build_view_injects_content_height_script_when_enabled(
 
     view = panel.build_view(object())
 
+    assert view.base_url == web_panel._PANEL_BASE_URL
+    assert view.base_url.absoluteString() == "https://usage-panel.invalid/"
     assert (CONTENT_HEIGHT_SCRIPT in view.loaded_html) is dynamic_height
     assert WINDOW_DRAG_SCRIPT in view.loaded_html
     assert "{{PANEL_FLAVOR}}" not in view.loaded_html
@@ -572,7 +615,7 @@ def test_web_panel_reloads_and_reinjects_after_content_termination() -> None:
     assert view._first_paint_done is False
     assert view._last_injected_payload is None
     assert view._pending == {"codex": {"session": {"percent": 67}}}
-    assert view.loaded_html == [("<html>usage</html>", None)]
+    assert view.loaded_html == [("<html>usage</html>", web_panel._PANEL_BASE_URL)]
     assert view.reloads == 0
 
 
@@ -601,7 +644,7 @@ def test_web_panel_reloads_when_state_injection_fails() -> None:
 
     assert view._ready is False
     assert view._pending == payload
-    assert view.loaded_html == [("<html>usage</html>", None)]
+    assert view.loaded_html == [("<html>usage</html>", web_panel._PANEL_BASE_URL)]
     assert view.reloads == 0
 
 
@@ -662,8 +705,8 @@ def test_web_panel_caps_reloads_when_state_injection_keeps_failing() -> None:
         web_panel._handle_injection_error(view, payload, "boom")
 
     assert view.loaded_html == [
-        ("<html>usage</html>", None),
-        ("<html>usage</html>", None),
+        ("<html>usage</html>", web_panel._PANEL_BASE_URL),
+        ("<html>usage</html>", web_panel._PANEL_BASE_URL),
     ]
     assert view.reloads == 0
     assert view._pending is None
@@ -671,9 +714,9 @@ def test_web_panel_caps_reloads_when_state_injection_keeps_failing() -> None:
     web_panel._reload_web_panel(view)
 
     assert view.loaded_html == [
-        ("<html>usage</html>", None),
-        ("<html>usage</html>", None),
-        ("<html>usage</html>", None),
+        ("<html>usage</html>", web_panel._PANEL_BASE_URL),
+        ("<html>usage</html>", web_panel._PANEL_BASE_URL),
+        ("<html>usage</html>", web_panel._PANEL_BASE_URL),
     ]
     assert view.reloads == 0
 

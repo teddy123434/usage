@@ -43,6 +43,7 @@ REPORT_FILTER_JS = r"""(() => {
     muse: '#d7ba62',
   };
   let activeBounds = null;
+  let activeShortcut = null;
 
   function rowTokens(row) {
     return Number(row[4]) + Number(row[5]) + Number(row[6]) + Number(row[7]);
@@ -228,7 +229,7 @@ REPORT_FILTER_JS = r"""(() => {
       peakTokens: Math.max(0, peakTokens),
       unpricedTokens,
       // 前期只要有一天早於資料的第一天，那段本來就沒資料，拿來當基準會算出假成長。
-      hasPrevious: previousRows.length > 0 && previousBounds.from >= cube.dates[0],
+      hasPrevious: previousRows.length > 0 && Boolean(firstTokenDate) && previousBounds.from >= firstTokenDate,
       previousTokens: previousRows.reduce((total, row) => total + rowTokens(row), 0),
       previousCost: previousRows.reduce((total, row) => total + Number(row[8]), 0),
     };
@@ -322,7 +323,18 @@ REPORT_FILTER_JS = r"""(() => {
   liveModelGroups().forEach((group) => {
     bindModelGroup(group, savedModelIds.has(group.dataset.agentId));
   });
+  const {exportFrom, exportTo, exportShortcut, defaultRange} = document.body?.dataset || {};
+  const dateFilter = document.querySelector('[data-date-filter]');
+  const fromInput = dateFilter?.querySelector('[data-date-from]');
+  const toInput = dateFilter?.querySelector('[data-date-to]');
+  // Masked exports remove the cube, so restore their dates before the early return.
+  if (exportFrom && exportTo && fromInput && toInput) {
+    fromInput.value = exportFrom;
+    toInput.value = exportTo;
+  }
   if (!cube || !Array.isArray(cube.dates) || !Array.isArray(cube.rows)) return;
+  const firstTokenRow = cube.rows.find((row) => rowTokens(row) > 0);
+  const firstTokenDate = firstTokenRow ? cube.dates[Number(firstTokenRow[0])] : null;
 
   function formatTokens(value) {
     if (value >= 999950000) return `${(value / 1000000000).toFixed(2)}B`;
@@ -360,6 +372,41 @@ REPORT_FILTER_JS = r"""(() => {
 
   function isUnattributed(value) {
     return value == null || value === '' || value === 'unknown';
+  }
+
+  function isLegacyUnattributedProjectRow(row) {
+    return row[10] === 1 && isUnattributed(cube.projects[Number(row[3])]);
+  }
+
+  function projectSummaryRows(rows) {
+    const groups = {};
+    rows.forEach((row) => {
+      const projectIndex = Number(row[3]);
+      const unattributed = isLegacyUnattributedProjectRow(row);
+      const key = unattributed ? `u:${projectIndex}` : `p:${projectIndex}`;
+      if (!Object.prototype.hasOwnProperty.call(groups, key)) {
+        groups[key] = {
+          projectIndex,
+          name: String(cube.projects[projectIndex] || ''),
+          isUnattributed: unattributed,
+          tokens: 0,
+          cost: 0,
+          costKnown: false,
+        };
+      }
+      const item = groups[key];
+      item.tokens += rowTokens(row);
+      item.cost += Number(row[8]);
+      const model = cube.models[Number(row[2])];
+      item.costKnown = item.costKnown || Boolean(model && model.cost_known);
+    });
+    const all = Object.values(groups)
+      .filter((item) => item.tokens > 0 || item.cost > 0)
+      .sort((left, right) => right.tokens - left.tokens || left.projectIndex - right.projectIndex);
+    return {
+      ranked: all.filter((item) => !item.isUnattributed),
+      unattributed: all.filter((item) => item.isUnattributed),
+    };
   }
 
   function modelColor(name) {
@@ -456,7 +503,7 @@ REPORT_FILTER_JS = r"""(() => {
     const byModel = aggregateRows(
       cube.rows,
       2,
-      (row) => Number(row[3]) === projectIndex && (!activeBounds || rowMatches(activeBounds)(row))
+      (row) => Number(row[3]) === projectIndex && !isLegacyUnattributedProjectRow(row) && (!activeBounds || rowMatches(activeBounds)(row))
     );
     const details = Object.entries(byModel)
       .map(([modelIndex, item]) => ({modelIndex: Number(modelIndex), ...item}))
@@ -599,20 +646,11 @@ REPORT_FILTER_JS = r"""(() => {
     const list = projectSection.querySelector('.rank-list');
     if (!list) return;
     list.replaceChildren();
-    const byProject = aggregateRows(summary.rows, 3);
-    const projects = Object.entries(byProject)
-      .map(([projectIndex, item]) => ({
-        projectIndex: Number(projectIndex),
-        name: String(cube.projects[Number(projectIndex)] || ''),
-        ...item,
-      }))
-      .filter((item) => item.tokens > 0 || item.cost > 0)
-      .sort((left, right) => right.tokens - left.tokens || left.projectIndex - right.projectIndex);
-    const unattributed = projects.filter((project) => isUnattributed(project.name));
-    const displayed = projects.filter((project) => !isUnattributed(project.name)).slice(0, 10);
+    const {ranked, unattributed} = projectSummaryRows(summary.rows);
+    const displayed = ranked.slice(0, 10);
     displayed.forEach((project, index) => {
       const row = createRankRow(
-        project.name,
+        displayName(project.name),
         project,
         summary.tokens,
         index === 0 ? 'var(--chart-accent)' : null,
@@ -636,7 +674,7 @@ REPORT_FILTER_JS = r"""(() => {
       };
       list.append(createRankRow(shareConfig.unattributedProjects, item, summary.tokens, 'var(--chart-neutral)', {costKnown: item.costKnown, showShare: true}));
     }
-    if (!projects.length && remaining <= 0) {
+    if (!ranked.length && !unattributed.length && remaining <= 0) {
       const empty = document.createElement('div');
       empty.className = 'empty';
       empty.textContent = `→ ${shareConfig.emptyProjects}`;
@@ -1095,23 +1133,29 @@ REPORT_FILTER_JS = r"""(() => {
     const lines = ['type,name,share_pct,tokens,cost_usd'];
     if (!summary) return `${lines[0]}\r\n`;
     const total = summary.tokens;
-    const projects = Object.entries(aggregateRows(summary.rows, 3))
-      .map(([projectIndex, item]) => ({
-        projectIndex: Number(projectIndex),
-        name: String(cube.projects[Number(projectIndex)] || ''),
-        ...item,
-      }))
-      .filter((item) => item.tokens > 0 || item.cost > 0)
-      .sort((left, right) => right.tokens - left.tokens || left.projectIndex - right.projectIndex)
-      .slice(0, 10);
-    projects.forEach((project, index) => {
+    const {ranked, unattributed} = projectSummaryRows(summary.rows);
+    const displayed = ranked.slice(0, 10);
+    displayed.forEach((project, index) => {
       const name = maskProjects ? `Project ${index + 1}` : displayName(project.name);
       const share = total ? project.tokens / total * 100 : 0;
       lines.push([
         'project', csvField(name), share.toFixed(1),
-        String(Math.round(project.tokens)), csvCost(project.cost, true),
+        String(Math.round(project.tokens)), csvCost(project.cost, project.costKnown),
       ].join(','));
     });
+    if (unattributed.length) {
+      const tokens = unattributed.reduce((sum, project) => sum + project.tokens, 0);
+      const cost = unattributed.reduce((sum, project) => sum + project.cost, 0);
+      const costKnown = unattributed.some((project) => project.costKnown);
+      const name = maskProjects
+        ? `Project ${displayed.length + 1}`
+        : (shareConfig.unattributedProjects || displayName(unattributed[0].name));
+      const share = total ? tokens / total * 100 : 0;
+      lines.push([
+        'project', csvField(name), share.toFixed(1),
+        String(Math.round(tokens)), csvCost(cost, costKnown),
+      ].join(','));
+    }
     const models = Object.entries(aggregateRows(summary.rows, 2))
       .map(([modelIndex, item]) => ({modelIndex: Number(modelIndex), ...item}))
       .filter((item) => item.tokens > 0 || item.cost > 0)
@@ -1151,10 +1195,7 @@ REPORT_FILTER_JS = r"""(() => {
     if (agents.length) titles.tools = text(agents.length === 1 && agents[0].tokens >= summary.tokens ? 'title_tools_single' : 'title_tools_top', {
       tool: displayName(cube.agents[agents[0].index].name), pct: pct(agents[0].tokens, summary.tokens),
     });
-    const projects = Object.entries(aggregateRows(summary.rows, 3))
-      .filter(([index]) => !isUnattributed(cube.projects[Number(index)]))
-      .map(([, item]) => item)
-      .filter((item) => item.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+    const projects = projectSummaryRows(summary.rows).ranked.filter((item) => item.tokens > 0);
     if (projects.length >= 3) titles.projects = text('title_projects_top3', {
       pct: pct(projects.slice(0, 3).reduce((sum, p) => sum + p.tokens, 0), summary.tokens),
     });
@@ -1201,10 +1242,11 @@ REPORT_FILTER_JS = r"""(() => {
     }
   }
 
-  function applyBounds(bounds) {
+  function applyBounds(bounds, shortcut = null) {
     const summary = summarizeRange(bounds.from, bounds.to);
     if (!summary) return null;
     activeBounds = summary.bounds;
+    activeShortcut = shortcut;
     updateSummary(summary);
     updateNarrative(summary);
     rebuildTools(summary);
@@ -1223,15 +1265,15 @@ REPORT_FILTER_JS = r"""(() => {
 
   window.usageReportFilter.applyBounds = applyBounds;
   window.usageReportFilter.buildCsv = buildCsv;
+  window.usageReportFilter.currentBounds = () => activeBounds || normalizeBounds(
+    cube.dates[0], cube.dates[cube.dates.length - 1]
+  );
+  window.usageReportFilter.currentShortcut = () => activeShortcut;
 
-  const dateFilter = document.querySelector('[data-date-filter]');
   if (!dateFilter || !cube.dates.length) return;
-  const fromInput = dateFilter.querySelector('[data-date-from]');
-  const toInput = dateFilter.querySelector('[data-date-to]');
   const shortcutButtons = Array.from(dateFilter.querySelectorAll('[data-range]'));
 
-  function selectShortcut(key) {
-    const bounds = rangeBounds(key) || rangeBounds('all');
+  function selectShortcut(key, bounds = rangeBounds(key) || rangeBounds('all')) {
     if (!bounds) return;
     fromInput.value = bounds.from;
     toInput.value = bounds.to;
@@ -1240,7 +1282,7 @@ REPORT_FILTER_JS = r"""(() => {
     });
     const historyNote = document.querySelector('[data-history-note]');
     if (historyNote) historyNote.hidden = key !== 'all';
-    applyBounds(bounds);
+    applyBounds(bounds, key);
   }
 
   shortcutButtons.forEach((button) => {
@@ -1264,9 +1306,16 @@ REPORT_FILTER_JS = r"""(() => {
   fromInput.addEventListener('change', applyManualRange);
   toInput.addEventListener('change', applyManualRange);
 
-  const defaultRange = document.body.dataset.defaultRange || 'all';
-  selectShortcut(['today', 'last7', 'last30', 'month', 'all'].includes(defaultRange)
-    ? defaultRange
-    : 'all');
+  if (exportFrom && exportTo) {
+    if (shortcutButtons.some((button) => button.dataset.range === exportShortcut)) {
+      selectShortcut(exportShortcut, normalizeBounds(exportFrom, exportTo));
+    } else {
+      applyManualRange();
+    }
+  } else {
+    selectShortcut(['today', 'last7', 'last30', 'month', 'all'].includes(defaultRange)
+      ? defaultRange
+      : 'all');
+  }
 })();
 """

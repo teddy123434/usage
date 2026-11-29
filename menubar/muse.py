@@ -38,7 +38,7 @@ def project_quota(
     current = time.time() if now is None else now
     stale: MuseStaleState | None = None
     if probe.is_stale(quota, latest_session, current):
-        age = current - quota["checked_at"]
+        age = current - quota["observed_at"]
         # The existing age-only translations are shared with Grok.
         stale = (
             {"ageText": _t(language, "grok_stale_minutes", minutes=int(age // 60))}
@@ -59,8 +59,8 @@ def project_quota(
     return MuseQuotaProjection(session=rows[0], weekly=rows[1], stale=stale)
 
 
-def load_refresh_result(language: str, *, allow_probe: bool = True) -> MuseRefreshResult:
-    quota, latest = probe.load_quota_snapshot(allow_probe=allow_probe)
+def load_refresh_result(language: str, *, allow_paid_probe: bool = True) -> MuseRefreshResult:
+    quota, latest = probe.load_quota_snapshot(allow_paid_probe=allow_paid_probe)
     projection = project_quota(quota, language, latest_session=latest)
     return MuseRefreshResult(projection=projection, hide_muse=projection is None)
 

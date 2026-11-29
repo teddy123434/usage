@@ -43,6 +43,11 @@ _REAL_NATIVE_WORK_AREA = wintray._WindowsTrayController._native_work_area_for_po
 
 
 @pytest.fixture(autouse=True)
+def _isolate_webview_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(wintray, "_WEBVIEW_STORAGE_DIR", tmp_path / ".usage" / "webview")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_monitor_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep placement tests on their fake screens when CI runs on real Windows."""
     monkeypatch.setattr(
@@ -1416,7 +1421,7 @@ def test_switch_panel_keeps_dragged_position_before_new_height_is_measured(
         move=lambda x, y: moves.append((x, y)),
         show=lambda: None,
         hide=lambda: None,
-        load_html=lambda html: None,
+        load_url=lambda html: None,
         evaluate_js=lambda code: None,
     )
     controller = wintray._WindowsTrayController(mock=True, interval=60)
@@ -1466,7 +1471,7 @@ def test_switch_panel_keeps_dragged_position_on_secondary_monitor(
         move=lambda x, y: moves.append((x, y)),
         show=lambda: None,
         hide=lambda: None,
-        load_html=lambda html: None,
+        load_url=lambda html: None,
         evaluate_js=lambda code: None,
     )
     controller = wintray._WindowsTrayController(mock=True, interval=60)
@@ -1516,7 +1521,7 @@ def test_switch_panel_message_returns_menu_instead_of_cycling(
     menu = controller.handle_panel_message("switch")
 
     assert isinstance(menu, list)
-    assert menu[2]["i18nKey"] == "switch_panel"
+    assert any(entry.get("i18nKey") == "switch_panel" for entry in menu)
     assert switched_to == []
 
 
@@ -1575,13 +1580,9 @@ def test_panel_menu_data_is_localized_and_reads_current_checks(
 
     menu = controller._panel_menu_data()
 
-    assert menu[0] == {
-        "i18nKey": "panel_ai_daily",
-        "label": "AI Update Daily",
-        "action": "open_ai_daily",
-    }
+    assert menu[0] == {"i18nKey": "panel_blog", "label": "Blog", "action": "open_blog"}
     assert [entry.get("i18nKey", entry.get("type")) for entry in menu] == [
-        "panel_ai_daily",
+        "panel_blog",
         "separator",
         "switch_panel",
         "hide_sections_menu",
@@ -1596,6 +1597,7 @@ def test_panel_menu_data_is_localized_and_reads_current_checks(
         "claude_code_section",
         "separator",
         "check_update",
+        "report_issue",
     ]
     panels = cast(list[dict[str, object]], menu[2]["children"])
     hidden_sections = cast(list[dict[str, object]], menu[3]["children"])
@@ -1672,6 +1674,7 @@ def test_panel_and_tray_menus_render_the_shared_model(
         "tray_provider_menu",
         "quota_label_menu",
         "quota_notifications_menu",
+        "report_issue",
         "reset_panel_position",
         "separator",
         "quit",
@@ -1722,7 +1725,7 @@ def test_tray_quit_label_removes_the_power_glyph() -> None:
 @pytest.mark.parametrize(
     ("payload", "method", "expected"),
     [
-        ({"action": "open_ai_daily"}, "open_ai_daily", ()),
+        ({"action": "open_blog"}, "open_blog", ()),
         ({"action": "set_tray_provider", "provider": "codex"}, "set_tray_provider", ("codex",)),
         ({"action": "toggle_quota_label"}, "toggle_quota_label", ()),
         ({"action": "reset_panel_position"}, "reset_panel_position", ()),
@@ -1775,7 +1778,7 @@ def test_card_order_persists_into_the_next_loaded_panel(
     loaded: list[str] = []
     window = SimpleNamespace(
         evaluate_js=injected.append,
-        load_html=loaded.append,
+        load_url=loaded.append,
     )
     controller = wintray._WindowsTrayController(mock=True, interval=60)
     controller.window = window
@@ -1831,13 +1834,19 @@ def test_run_app_wires_pystray_and_pywebview(
 
     def create_window(*args: object, **kwargs: object) -> object:
         events.append(("window", args[0], kwargs["hidden"], kwargs["background_color"]))
+        assert "html" not in kwargs
+        felt = wintray._WEBVIEW_STORAGE_DIR.parent / "usage-panels" / "usage-felt.html"
+        assert kwargs["url"] == felt.as_uri()
+        assert felt.stat().st_size > 2 * 1024 * 1024
         return window
 
     FakeMenu.SEPARATOR = object()  # type: ignore[attr-defined]
     fake_pystray = SimpleNamespace(Icon=FakeIcon, Menu=FakeMenu, MenuItem=FakeMenuItem)
     fake_webview = SimpleNamespace(
         create_window=create_window,
-        start=lambda **kwargs: events.append(("start", kwargs["gui"], kwargs["storage_path"])),
+        start=lambda **kwargs: events.append(
+            ("start", kwargs["gui"], kwargs["storage_path"], kwargs["private_mode"])
+        ),
     )
     monkeypatch.setitem(sys.modules, "pystray", fake_pystray)
     monkeypatch.setitem(sys.modules, "webview", fake_webview)
@@ -1847,19 +1856,56 @@ def test_run_app_wires_pystray_and_pywebview(
     monkeypatch.setattr(wintray._WindowsTrayController, "attach", lambda self, icon, view: None)
     # A tray may genuinely be running on the machine executing the tests.
     monkeypatch.setattr(wintray, "_acquire_single_instance_lock", lambda: True)
+    monkeypatch.setattr(wintray, "_active_panel_id", lambda: "felt")
 
     wintray.run_app(mock=True, interval=60)
 
     assert wintray._WEBVIEW_STORAGE_DIR.name == "webview"
-    assert wintray._WEBVIEW_STORAGE_DIR.parent == Path.home() / ".usage"
     assert events == [
         ("window", "usage", True, "#eef2f7"),
         "loaded_handler",
         ("icon", "usage"),
         "tray_menu",
         "run_detached",
-        ("start", "edgechromium", str(wintray._WEBVIEW_STORAGE_DIR)),
+        ("start", "edgechromium", str(wintray._WEBVIEW_STORAGE_DIR), False),
     ]
+
+
+def test_felt_file_url_stays_stable_across_panel_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+    controller = wintray._WindowsTrayController(mock=True, interval=60)
+    loaded: list[str] = []
+    controller.window = _window(load_url=loaded.append)
+    monkeypatch.setattr(wintray, "_save_active_panel_id", lambda _panel: None)
+    for panel in ("felt", "classic", "felt"):
+        controller.switch_panel(panel)
+
+    directory = wintray._WEBVIEW_STORAGE_DIR.parent / "usage-panels"
+    felt = directory / "usage-felt.html"
+    assert loaded == [felt.as_uri(), (directory / "usage-classic.html").as_uri(), felt.as_uri()]
+    assert felt.stat().st_size > 2 * 1024 * 1024
+    html = felt.read_text(encoding="utf-8")
+    assert 'window.usageHost = "windows"' in html
+    assert "data:image/webp;base64," in html
+    assert "usageApplyState" in html
+
+
+def test_switch_panel_keeps_previous_selection_when_page_cannot_be_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = wintray._WindowsTrayController(mock=True, interval=60)
+    controller.active_panel_id = "classic"
+    controller.window = _window(load_url=lambda url: pytest.fail(f"unexpected navigation: {url}"))
+    monkeypatch.setattr(
+        wintray, "_save_active_panel_id", lambda panel: pytest.fail(f"unexpected save: {panel}")
+    )
+
+    def fail(_path: Path, _html: str) -> None:
+        raise PermissionError("panel directory")
+
+    monkeypatch.setattr(wintray, "_atomic_write_text", fail)
+    with pytest.raises(PermissionError, match="panel directory"):
+        controller.switch_panel("felt")
+    assert controller.active_panel_id == "classic"
 
 
 def test_on_loaded_does_not_place_hidden_window() -> None:
@@ -2567,6 +2613,25 @@ def test_codex_with_only_weekly_window_uses_weekly_quota(
     assert wintray.tray_icon_style(drawn[0])[0] == expected
     assert controller.icon.title.startswith("Codex Weekly:")
     assert "Codex :" not in controller.icon.title
+
+
+@pytest.mark.parametrize("weekly_percent", [42.0, None])
+def test_claude_weekly_only_plan_uses_weekly_quota(
+    monkeypatch: pytest.MonkeyPatch, weekly_percent: float | None
+) -> None:
+    controller = wintray._WindowsTrayController(mock=True, interval=60)
+    controller.latest_state = replace(
+        _state(),
+        claude_session=replace(_state().claude_session, percent=None),
+        claude_weekly=replace(_state().claude_weekly, percent=weekly_percent),
+    )
+    drawn: list[float | None] = []
+    progress: list[float | None] = []
+    controller.icon = SimpleNamespace(icon=None, title=None, update_menu=lambda: None)
+    monkeypatch.setattr(wintray, "draw_tray_icon", drawn.append)
+    monkeypatch.setattr(controller, "_update_taskbar_progress", progress.append)
+    controller.set_tray_provider("claude")
+    assert drawn == progress == [weekly_percent]
 
 
 def test_selected_provider_is_used_when_showing_and_reloading_panel(
@@ -3463,7 +3528,6 @@ def test_menu_actions_pass_real_pystray_signature_validation() -> None:
         reset_panel_position=lambda: None,
         refresh=lambda: None,
         toggle_login=lambda: None,
-        open_ai_daily=lambda: None,
         toggle_hide_section=lambda key: None,
         toggle_quota_notifications=lambda: None,
         select_quota_threshold=lambda percent: None,
@@ -3471,6 +3535,7 @@ def test_menu_actions_pass_real_pystray_signature_validation() -> None:
         toggle_session_resume=lambda: None,
         toggle_terse_mode=lambda: None,
         check_update=lambda: None,
+        report_issue=lambda: None,
         quit=lambda: None,
     )
 
@@ -4328,3 +4393,80 @@ def test_hidden_poll_refreshes_soon_after_countdown_starts(
     controller._poll_loop()
 
     assert waits == [60]
+
+
+def test_windows_empty_state_marks_totals_not_ready() -> None:
+    controller = wintray._WindowsTrayController(mock=True, interval=60)
+
+    state = controller._empty_state()
+
+    assert state.totals_ready is False
+
+
+def test_shim_marks_windows_before_panel_scripts_run() -> None:
+    # The felt panel decides at load whether to offer sharing; window.pywebview arrives later.
+    html = wintray.panel_html("felt.html")
+    marker = html.index('window.usageHost = "windows";')
+    assert marker < html.index("const canShare")
+
+
+def test_windows_hidden_provider_suppresses_notifications_while_visible_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quota.notifications import QuotaNotifier
+    from usage_common import prefs as common_prefs
+
+    common_prefs._save_preferences({"hide_claude_section": True})
+    monkeypatch.setattr(wintray, "_quota_notifications_enabled", lambda: True)
+    state = menubar_state._empty_state()
+    sent: list[tuple[str, str, float | None]] = []
+    controller = SimpleNamespace(
+        _quota_notifier=QuotaNotifier(),
+        mock=False,
+        _send_quota_notification=lambda event, _state: sent.append(
+            (event.channel, event.kind, event.threshold)
+        ),
+    )
+
+    state.claude_session = replace(state.claude_session, percent=80.0, available=True)
+    state.codex_session = replace(state.codex_session, percent=80.0, available=True)
+    wintray._WindowsTrayController._process_quota_notifications(cast(Any, controller), state)
+    assert sent == []
+
+    state.claude_session = replace(state.claude_session, percent=95.0, available=True)
+    state.codex_session = replace(state.codex_session, percent=95.0, available=True)
+    wintray._WindowsTrayController._process_quota_notifications(cast(Any, controller), state)
+    assert sent == [("codex_session", "warn", 90.0)]
+
+
+def test_windows_unhiding_provider_does_not_replay_old_notifications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quota.notifications import QuotaNotifier
+    from usage_common import prefs as common_prefs
+
+    common_prefs._save_preferences({"hide_muse_section": True})
+    monkeypatch.setattr(wintray, "_quota_notifications_enabled", lambda: True)
+    state = menubar_state._empty_state()
+    sent: list[tuple[str, str, float | None]] = []
+    controller = SimpleNamespace(
+        _quota_notifier=QuotaNotifier(),
+        mock=False,
+        _send_quota_notification=lambda event, _state: sent.append(
+            (event.channel, event.kind, event.threshold)
+        ),
+    )
+
+    for pct in (80.0, 95.0, 100.0, 5.0):
+        state.muse_weekly = replace(state.muse_weekly, percent=pct, available=True)
+        wintray._WindowsTrayController._process_quota_notifications(cast(Any, controller), state)
+    assert sent == []
+
+    common_prefs._save_preferences({"hide_muse_section": False})
+    state.muse_weekly = replace(state.muse_weekly, percent=10.0, available=True)
+    wintray._WindowsTrayController._process_quota_notifications(cast(Any, controller), state)
+    assert sent == []
+
+    state.muse_weekly = replace(state.muse_weekly, percent=92.0, available=True)
+    wintray._WindowsTrayController._process_quota_notifications(cast(Any, controller), state)
+    assert sent == [("muse_weekly", "warn", 90.0)]

@@ -9,6 +9,7 @@ import json
 import math
 import re
 import sqlite3
+import struct
 import sys
 import time
 import urllib.error
@@ -25,15 +26,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from installer import session_hooks, setup_hook  # noqa: E402
+from installer import codex_statusline, session_hooks, setup_hook  # noqa: E402
 from loaders import (  # noqa: E402
     agy_loader,
     agy_quota_probe,
+    chromium_cache,
+    claude_desktop,
     codex_loader,
     grok_loader,
     grok_quota_probe,
     muse_quota_probe,
 )
+from loaders._shared_cache_file import read_range  # noqa: E402
 from usage_common import service_status  # noqa: E402
 from usage_hooks import usage_statusline  # noqa: E402
 
@@ -68,6 +72,7 @@ KNOWN_STATUS = frozenset(
         "_received_at_ts",
         "_rate_limits_session_id",
         "_rate_limits_account_uuid",
+        "_rate_limits_observed_at",
     ]
 )
 KNOWN_CLAUDE_LIMITS = frozenset({"five_hour", "seven_day"})
@@ -314,6 +319,39 @@ def check_claude_transcript() -> Result:
     return _result(path, broken, new)
 
 
+def check_claude_desktop() -> Result:
+    paths = [path for path in claude_desktop.desktop_history_paths() if path.parent.is_dir()]
+    if not paths:
+        return "NO_DATA", "Claude Desktop is not installed"
+    broken = []
+    for path in paths:
+        index = path.parent / "Cache" / "Cache_Data" / "index"
+        if index.exists():
+            header = read_range(index, 0, 8)
+            simple = header == struct.pack("<Q", chromium_cache.SIMPLE_MAGIC)
+            block = (
+                len(header) >= 4
+                and struct.unpack_from("<I", header)[0] == chromium_cache.BLOCK_MAGIC
+            )
+            if not simple and not block:
+                broken.append(f"{index}: unrecognized HTTP cache index format ({header.hex()})")
+        if path.exists():
+            try:
+                version = _get(_json(path), "version")
+            except ValueError as exc:
+                broken.append(str(exc))
+            else:
+                if type(version) is not int or version not in {1, 2}:
+                    broken.append(f"{path}: unsupported history version {version!r}")
+    profile = paths[0].parent
+    if claude_desktop.load_desktop_quota(time.time()) is None:
+        detail = "no usable Desktop quota (history too old and no fresh cached /usage response)"
+        if not broken:
+            return "NO_DATA", f"{profile}: {detail}"
+        broken.append(detail)
+    return _result(profile, broken)
+
+
 def check_codex_sessions() -> Result:
     paths = sorted(
         codex_loader.SESSIONS_DIR.glob("**/*.jsonl"),
@@ -534,6 +572,7 @@ def hook_pairs() -> list[tuple[Path, Path]]:
             ("usage_statusline_forwarder.py", setup_hook.FORWARDER_TARGET),
             ("usage_statusline_agy.py", setup_hook.AGY_HOOK_TARGET),
             ("usage_statusline_grok.py", setup_hook.GROK_HOOK_TARGET),
+            ("usage_statusline_codex.py", codex_statusline.PROVIDER_TARGET),
             ("usage_session_resume.py", session_hooks.RESUME_HOOK_TARGET),
             ("usage_terse_mode.py", session_hooks.TERSE_HOOK_TARGET),
             ("usage_terse_mode.py", session_hooks.CODEX_TERSE_HOOK_TARGET),
@@ -550,9 +589,15 @@ def check_hook_copies(source: Path, target: Path) -> Result:
     original, installed = source.read_bytes(), target.read_bytes()
     pattern = rb'(?m)^__version__\s*=\s*[\'"]([^\'"\r\n]+)[\'"]'
     old, current = re.search(pattern, installed), re.search(pattern, original)
-    # These two installers compare bytes rather than versions (setup_hook's
-    # _agy_hook_script_is_stale / _grok_hook_script_is_stale); neither is versioned.
-    if source.name in {"usage_statusline_agy.py", "usage_statusline_grok.py"} and current is None:
+    # These installers compare bytes rather than versions (setup_hook's
+    # _agy_hook_script_is_stale / _grok_hook_script_is_stale and
+    # codex_statusline.script_is_stale); none is versioned.
+    bytes_compared = {
+        "usage_statusline_agy.py",
+        "usage_statusline_grok.py",
+        "usage_statusline_codex.py",
+    }
+    if source.name in bytes_compared and current is None:
         return _result(
             target,
             []
@@ -616,6 +661,7 @@ def main() -> int:
     checks: list[tuple[str, Callable[[], Result]]] = [
         ("claude_statusline", check_claude_statusline),
         ("claude_transcript", check_claude_transcript),
+        ("claude_desktop", check_claude_desktop),
         ("codex_sessions", check_codex_sessions),
         ("codex_sqlite", check_codex_sqlite),
         ("agy_conversations", check_agy_conversations),

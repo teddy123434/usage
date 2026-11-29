@@ -58,7 +58,7 @@
     [hidden] { display: none !important; }
     .row {
       --pct: 0; display: grid; grid-template-columns: minmax(0,1fr) auto;
-      grid-template-rows: auto 34px auto 5px; align-items: center;
+      grid-template-rows: auto 34px auto 9px; align-items: center;
       column-gap: 8px; row-gap: 2px; min-width: 0; margin-top: 7px;
     }
     .row + .row { padding-top: 8px; border-top: 1px solid var(--line); }
@@ -97,7 +97,7 @@
       animation: monitor-blink 1.7s ease-in-out infinite;
     }
     .track {
-      grid-column: 1 / -1; grid-row: 4; position: relative; height: 5px;
+      grid-column: 1 / -1; grid-row: 4; position: relative; height: 5px; margin-top: 4px;
       border-radius: 3px; background: var(--track); overflow: visible;
     }
     .track::after {
@@ -140,7 +140,7 @@
       width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 4px;
       background: var(--surface); color: var(--projects); font: 600 11px var(--mono);
     }
-    .proj-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .proj-name { min-width: 0; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
     .proj-tokens { color: var(--text); font: 700 13.5px var(--mono); white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
     .proj-cost { min-width: 52px; color: var(--muted); font: 12px var(--mono); white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
     .proj-bar { grid-column: 1 / -1; height: 3px; background: var(--track); overflow: hidden; }

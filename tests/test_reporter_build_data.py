@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Self
@@ -16,10 +18,20 @@ from typing import Any, Self
 import pytest
 
 from adapters.types import AgentInfo, UsageEntry
-from analyzer import persona_loader, reporter, subscription
+from analyzer import (
+    claude_activity,
+    ledger_legacy_backfill,
+    persona_loader,
+    reporter,
+    subscription,
+    usage_snapshot,
+)
 from analyzer.aggregator import aggregate_sessions
 from loaders import codex_loader, history_loader
 from usage_common import pricing
+from usage_common.file_lock import LockTimeout
+
+_LOAD_YEAR_DATA_CACHED = reporter._load_year_data_cached
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -168,7 +180,9 @@ def _sandbox_reporter_dependencies(
 
     monkeypatch.setattr(reporter, "YEAR_CACHE_PATH", tmp_path / ".usage" / "year_cache.json")
     monkeypatch.setattr(reporter, "YEAR_LEDGER_PATH", tmp_path / ".usage" / "year_ledger.json")
-    monkeypatch.setattr(reporter, "_load_year_data_cached", lambda _agents: _empty_year_payload())
+    monkeypatch.setattr(
+        reporter, "_load_year_data_cached", lambda _agents, **_kwargs: _empty_year_payload()
+    )
     monkeypatch.setattr(reporter, "_load_persona_for_period", lambda _period: None)
     monkeypatch.setattr(reporter, "is_model_priced", lambda model: model != "unknown")
     monkeypatch.setattr("analyzer.reporter.subscription.load_subscriptions", lambda: [])
@@ -199,6 +213,108 @@ def _sandbox_reporter_dependencies(
             os.environ["TZ"] = original_tz
         if hasattr(time, "tzset"):
             time.tzset()
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_report_uses_corrected_agy_day_in_both_details_and_year_cache(
+    monkeypatch: pytest.MonkeyPatch, warm_cache: bool
+) -> None:
+    today = datetime(2026, 11, 18, 12, tzinfo=UTC)
+    when = today - timedelta(days=6)
+    agent = AgentInfo("antigravity", "Antigravity", "", True)
+    old = _entry(
+        when=when,
+        session_id="agy",
+        model="gemini-3-pro",
+        project="work",
+        agent_id=agent.id,
+        input_tokens=80_000,
+    )
+    live = replace(old, input_tokens=20_000)
+    saved = usage_snapshot.record_entries([old], entry_dates={id(old): when.date()})
+    saved.pop("day_versions")
+    usage_snapshot._write_snapshot(saved)
+    days = reporter._aggregate_year_days([old])
+    days[when.date().isoformat()].pop("agent_versions")
+    reporter._write_year_ledger({"schema_version": reporter._YEAR_LEDGER_SCHEMA, "days": days})
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(today))
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_: [live])
+    monkeypatch.setattr(reporter, "_load_year_data_cached", _LOAD_YEAR_DATA_CACHED)
+    monkeypatch.setattr(claude_activity, "activity_dates", frozenset)
+    if warm_cache:
+        _LOAD_YEAR_DATA_CACHED([agent])
+
+    for _ in range(2):
+        data = reporter.build_report_data([agent], "all")
+        assert data["summary"]["total_tokens"] == data["contribution"]["total_tokens"] == 20_000
+        assert data["wrapped"]["total_tokens"] == 20_000
+
+    cached = reporter._read_year_cache()
+    assert cached is not None and cached["wrapped"]["total_tokens"] == 20_000
+
+
+def test_year_report_timeout_merges_new_usage_without_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    today = datetime(2026, 11, 18, 12, tzinfo=UTC)
+    agent = AgentInfo("codex", "Codex", "", True)
+    live = _entry(
+        when=today,
+        session_id="today",
+        model="gpt-5",
+        project="work",
+        agent_id=agent.id,
+        input_tokens=600,
+    )
+    yesterday = replace(
+        live, timestamp=today - timedelta(days=1), session_id="yesterday", input_tokens=200
+    )
+    reporter.persist_year_entries([yesterday, replace(live, input_tokens=300)], today.date())
+    ledger_bytes = reporter.YEAR_LEDGER_PATH.read_bytes()
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(today))
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_: [live])
+    monkeypatch.setattr(claude_activity, "activity_dates", frozenset)
+
+    @contextmanager
+    def held(_path: Path) -> Iterator[None]:
+        raise LockTimeout("ledger lock held")
+        yield
+
+    with monkeypatch.context() as locked:
+        locked.setattr(reporter, "exclusive_file_lock", held)
+        during = _LOAD_YEAR_DATA_CACHED([agent])
+        assert during["wrapped"]["total_tokens"] == 800
+        assert reporter.YEAR_LEDGER_PATH.read_bytes() == ledger_bytes
+        assert not reporter.YEAR_CACHE_PATH.exists()
+
+    assert _LOAD_YEAR_DATA_CACHED([agent]) == during
+    assert reporter.YEAR_CACHE_PATH.exists()
+
+
+def test_report_uses_live_usage_when_lock_parent_is_a_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    today = datetime(2026, 11, 18, 12, tzinfo=UTC)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("unavailable directory", encoding="utf-8")
+    monkeypatch.setattr(reporter, "YEAR_LEDGER_PATH", blocked / "year_ledger.json")
+    monkeypatch.setattr(reporter, "_load_year_data_cached", _LOAD_YEAR_DATA_CACHED)
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(today))
+    monkeypatch.setattr(claude_activity, "activity_dates", frozenset)
+    agent = AgentInfo("codex", "Codex", "", True)
+    live = _entry(
+        when=today,
+        session_id="today",
+        model="gpt-5",
+        project="work",
+        agent_id=agent.id,
+        input_tokens=900,
+    )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_: [live])
+
+    data = reporter.build_report_data([agent], "today")
+
+    assert data["summary"]["total_tokens"] == data["contribution"]["total_tokens"] == 900
 
 
 def test_build_report_data_calculates_each_entry_date_once(
@@ -1012,7 +1128,9 @@ def test_ledger_gap_preserves_composition_sessions_and_snapshot(
         cost_usd=1,
     )
     monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: [live])
-    monkeypatch.setattr(reporter, "_load_year_data_cached", lambda _agents: _empty_year_payload())
+    monkeypatch.setattr(
+        reporter, "_load_year_data_cached", lambda _agents, **_kwargs: _empty_year_payload()
+    )
     agents = [AgentInfo(id="claude-code", name="Claude Code", installed=True, data_dir="")]
     baseline = reporter.build_report_data(agents)
     days = reporter._aggregate_year_days([live])
@@ -1146,7 +1264,7 @@ def _ledger_day_payload(
 
 
 @pytest.mark.parametrize("old_versions", [None, {"antigravity": 1}])
-def test_merge_year_ledger_replaces_old_agy_day_when_all_sources_present(
+def test_merge_year_ledger_keeps_old_agy_day_when_session_ids_unavailable(
     old_versions: dict[str, int] | None,
 ) -> None:
     import json
@@ -1180,13 +1298,153 @@ def test_merge_year_ledger_replaces_old_agy_day_when_all_sources_present(
     saved = json.loads(reporter.YEAR_LEDGER_PATH.read_text(encoding="utf-8"))
     for result in (merged, saved):
         day = result["days"][day_key]
-        assert day["total_tokens"] == 4000
-        assert day["cost"] == 4.5
-        assert day["agent_tokens"] == {"antigravity": 3000, "codex": 1000}
-        assert day["project_tokens"] == {"new-proj": 4000}
+        assert day["total_tokens"] == 6000
+        assert day["cost"] == 9.0
+        assert day["agent_tokens"] == {"antigravity": 5000, "codex": 1000}
+        assert day["project_tokens"] == {"old-proj": 6000}
         assert day["sessions"] == 3
-        assert day["agent_versions"] == {"antigravity": 2}
-    assert merged["days"][day_key]["agent_versions"] is not reporter._LEDGER_AGENT_VERSIONS
+        assert day.get("agent_versions") == old_versions
+
+
+@pytest.mark.parametrize("operation", ["read", "merge"])
+def test_year_ledger_timeout_uses_saved_data_without_writing(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    import errno
+    from types import SimpleNamespace
+
+    from usage_common import file_lock
+
+    day = date(2026, 11, 1)
+    day_key = day.isoformat()
+    saved_day = _ledger_day_payload(
+        total_tokens=100,
+        cost=0.0,
+        agent_tokens={"codex": 100},
+        model_tokens={"gpt-5-codex": 100},
+        project_tokens={"proj": 100},
+        sessions=1,
+    )
+    _write_year_ledger_days({day_key: saved_day})
+
+    def held(*_args: object) -> None:
+        raise OSError(errno.EAGAIN, "lock is held")
+
+    monkeypatch.setattr(file_lock, "fcntl", SimpleNamespace(flock=held, LOCK_EX=2, LOCK_NB=4))
+    monkeypatch.setattr(
+        reporter, "exclusive_file_lock", lambda path: file_lock.exclusive_file_lock(path, 0)
+    )
+    writes: list[reporter._YearLedger] = []
+    monkeypatch.setattr(reporter, "_write_year_ledger", writes.append)
+    monkeypatch.setattr(ledger_legacy_backfill, "backfill_days", lambda _: True)
+
+    if operation == "read":
+        monkeypatch.setattr(
+            reporter, "datetime", _fixed_datetime(datetime(2026, 11, 1, 12, tzinfo=UTC))
+        )
+        data = reporter.build_report_data([], "today")
+        assert data["summary"]["total_tokens"] == 100
+    else:
+        current = reporter._aggregate_year_days(
+            [
+                _entry(
+                    when=datetime(2026, 11, 2, 12, tzinfo=UTC),
+                    session_id="new",
+                    model="gpt-5-codex",
+                    project="proj",
+                    agent_id="codex",
+                    input_tokens=200,
+                )
+            ]
+        )
+        # The background writer must see the timeout so it does not record a success.
+        with pytest.raises(file_lock.LockTimeout):
+            reporter._merge_year_ledger(current, trim_before=day)
+        # The year view merges the available entries without writing the ledger.
+        shown: list[dict[str, Any]] = []
+        monkeypatch.setattr(reporter, "_aggregate_year_days", lambda _entries: current)
+        monkeypatch.setattr(
+            reporter,
+            "_build_year_output_from_ledger",
+            lambda ledger, **_kwargs: shown.append(ledger["days"]),
+        )
+        reporter.build_year_data([])
+        assert shown == [{day_key: saved_day, **current}]
+    assert not writes
+
+
+def test_report_uses_year_ledger_when_lock_file_cannot_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    when = datetime(2026, 11, 1, 12, tzinfo=UTC)
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(when))
+    _write_year_ledger_days(
+        {
+            when.date().isoformat(): _ledger_day_payload(
+                total_tokens=100,
+                cost=0.0,
+                agent_tokens={"codex": 100},
+                model_tokens={"gpt-5-codex": 100},
+                project_tokens={"proj": 100},
+                sessions=1,
+            )
+        }
+    )
+    real_open = os.open
+    lock_path = reporter.YEAR_LEDGER_PATH.with_suffix(".json.lock")
+
+    def open_file(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == lock_path:
+            raise PermissionError("lock file is read-only")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    assert reporter.build_report_data([], "today")["summary"]["total_tokens"] == 100
+
+
+def test_report_does_not_backfill_corrected_agy_tokens_from_stale_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from analyzer import usage_snapshot
+
+    when = datetime(2026, 11, 1, 12, tzinfo=UTC)
+    day = when.date()
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(when))
+
+    def agy(tokens: int) -> UsageEntry:
+        return _entry(
+            when=when,
+            session_id="agy-1",
+            model="gemini-3-pro",
+            project="proj",
+            agent_id="antigravity",
+            input_tokens=tokens,
+        )
+
+    old = agy(5000)
+    monkeypatch.setattr(usage_snapshot, "AGENT_VERSIONS", {"antigravity": 1})
+    usage_snapshot.record_entries([old], entry_dates={id(old): day})
+    monkeypatch.setattr(usage_snapshot, "AGENT_VERSIONS", {"antigravity": 2})
+    _write_year_ledger_days(
+        {
+            day.isoformat(): _ledger_day_payload(
+                total_tokens=5000,
+                cost=0.0,
+                agent_tokens={"antigravity": 5000},
+                model_tokens={"gemini-3-pro": 5000},
+                project_tokens={old.project or "unknown": 5000},
+                sessions=1,
+                agent_versions={"antigravity": 1},
+            )
+        }
+    )
+    live = agy(3000)
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: [live])
+    data = reporter.build_report_data([AgentInfo("antigravity", "Antigravity", "", True)], "today")
+    assert (
+        usage_snapshot.period_totals(usage_snapshot.read_snapshot(), day, day).total_tokens == 3000
+    )
+    assert data["summary"]["total_tokens"] == 3000
 
 
 def test_merge_year_ledger_keeps_old_agy_day_when_other_agent_missing() -> None:
@@ -1393,16 +1651,14 @@ def test_read_year_ledger_accepts_days_without_agent_versions_and_persists_new_d
             AgentInfo("codex", "Codex", "~/.codex", True),
         ]
     )
-    assert year_data["wrapped"]["total_tokens"] == 4700
+    assert year_data["wrapped"]["total_tokens"] == 6700
     assert reporter._YEAR_LEDGER_SCHEMA == 1
     assert reporter._YEAR_CACHE_SCHEMA == 11
 
     persisted = json.loads(reporter.YEAR_LEDGER_PATH.read_text(encoding="utf-8"))
-    assert persisted["days"]["2026-11-01"]["agent_versions"] == {"antigravity": 2}
+    assert "agent_versions" not in persisted["days"]["2026-11-01"]
     assert persisted["days"]["2026-11-02"]["agent_versions"] == {"antigravity": 2}
-    assert reporter._read_year_ledger()["days"]["2026-11-01"]["agent_versions"] == {
-        "antigravity": 2
-    }
+    assert "agent_versions" not in reporter._read_year_ledger()["days"]["2026-11-01"]
 
 
 @pytest.mark.parametrize("coverage", ["none", "claude-code", "unknown", "codex"])
@@ -1471,24 +1727,36 @@ def test_report_claude_activity_preserves_usage_and_bounds(
     monkeypatch.setattr(reporter, "calculate_cost", lambda entry: float(entry.cost_usd or 0.0))
     agents = [AgentInfo("codex", "Codex", "", True)]
     data = reporter.build_report_data(agents, "all")
-    assert data["summary"]["active_days"] == 3
-    expected_missing = (
-        ["2026-04-28"] if coverage in {"claude-code", "unknown"} else ["2026-04-27", "2026-04-28"]
-    )
+    assert data["summary"]["active_days"] == 4
+    expected_missing = ["2026-04-01"]
+    if coverage not in {"claude-code", "unknown"}:
+        expected_missing.append("2026-04-27")
+    expected_missing.append("2026-04-28")
     assert data["claude_missing_dates"] == expected_missing
     assert data["claude_missing_days"] == len(expected_missing)
-    assert data["date_from"] == "2026-04-26"
+    assert data["date_from"] == "2026-04-01"
     assert data["date_to"] == "2026-04-28"
-    assert data["cube"]["claude_activity_dates"] == ["2026-04-27", "2026-04-28"]
-    # Removing the activity source changes only activity metadata and active-day counts.
+    assert data["cube"]["claude_activity_dates"] == ["2026-04-01", "2026-04-27", "2026-04-28"]
+    # Removing the activity source shortens the range and preserves recorded usage.
     activity_file.write_text("{}", encoding="utf-8")
     baseline = reporter.build_report_data(agents, "all")
-    for key in ["by_agent", "by_model", "by_project", "daily_trend", "comparison", "sessions"]:
+    for key in ["by_agent", "by_model", "by_project", "comparison"]:
         assert dict(data)[key] == dict(baseline)[key]
+    assert baseline["date_from"] == "2026-04-26"
+    assert data["daily_trend"][25:] == baseline["daily_trend"]
+    assert data["summary"]["total_days"] == 28
     for key in data["summary"]:
-        if key != "active_days":
+        if key not in {"active_days", "total_days"}:
             assert dict(data["summary"])[key] == dict(baseline["summary"])[key]
-    assert data["cube"]["rows"] == baseline["cube"]["rows"]
+    for row, baseline_row in zip(data["cube"]["rows"], baseline["cube"]["rows"], strict=True):
+        assert data["cube"]["dates"][int(row[0])] == baseline["cube"]["dates"][int(baseline_row[0])]
+        assert row[1:] == baseline_row[1:]
+    for session, baseline_session in zip(data["sessions"], baseline["sessions"], strict=True):
+        assert (
+            data["cube"]["dates"][session["date_idx"]]
+            == baseline["cube"]["dates"][baseline_session["date_idx"]]
+        )
+        assert dict(session, date_idx=baseline_session["date_idx"]) == baseline_session
 
 
 def test_report_zero_token_messages_do_not_count_as_active(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1529,6 +1797,39 @@ def test_report_activity_only_day_has_no_usage(monkeypatch: pytest.MonkeyPatch) 
     assert data["summary"]["cost_usd"] == 0
     assert data["daily_trend"] == [{"date": "2026-04-27", "tokens": 0, "cost": 0.0}]
     assert data["cube"]["rows"] == []
+
+
+@pytest.mark.parametrize("has_usage", [False, True])
+def test_all_report_starts_at_earlier_claude_activity(
+    monkeypatch: pytest.MonkeyPatch, has_usage: bool
+) -> None:
+    from analyzer import claude_activity
+    from ui import html_report
+
+    today = datetime(2026, 4, 28, 12, tzinfo=UTC)
+    activity_day = date(2026, 4, 26)
+    monkeypatch.setattr(reporter, "datetime", _fixed_datetime(today))
+    monkeypatch.setattr(claude_activity, "activity_dates", lambda: frozenset({activity_day}))
+    entry = _entry(
+        when=today,
+        session_id="codex",
+        model="priced",
+        project="proj",
+        agent_id="codex",
+        input_tokens=100,
+    )
+    monkeypatch.setattr(reporter, "_load_agent_entries", lambda *_args: [entry])
+    agents = [AgentInfo("codex", "Codex", "", True)] if has_usage else []
+
+    data = reporter.build_report_data(agents, "all")
+
+    assert data["date_from"] == activity_day.isoformat()
+    assert data["claude_missing_dates"] == [activity_day.isoformat()]
+    assert data["summary"]["active_days"] == 1 + has_usage
+    assert data["summary"]["total_tokens"] == (100 if has_usage else 0)
+    assert data["cube"]["dates"][0] == activity_day.isoformat()
+    html = html_report.generate_html(data, language="en")
+    assert 'data-date-from min="2026-04-26" max="2026-04-28"' in html
 
 
 def test_report_unknown_ledger_excludes_missing_even_without_synthetic_rows(
@@ -1666,3 +1967,138 @@ def test_year_activity_colors_preserve_tokens_and_tooltips(monkeypatch: pytest.M
     rendered = html_report._render_contribution_section(data, "en")
     title = html_report._t("en", "contribution_cell_title", date="2026-05-09", tokens="0")
     assert f'class="contribution-cell level-1" title="{title}"' in rendered
+
+
+def test_year_ledger_cross_process_lock_preserves_backfill_and_new_day(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    import threading
+    from contextlib import closing
+
+    legacy_day = "2026-11-15"
+    new_day = "2026-11-16"
+    ledger_path = tmp_path / "year_ledger.json"
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "days": {
+                    legacy_day: {
+                        "total_tokens": 100,
+                        "cost": 0.0,
+                        "agent_tokens": {},
+                        "model_tokens": {},
+                        "project_tokens": {},
+                        "sessions": 1,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "state_5.sqlite"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "CREATE TABLE threads (created_at INTEGER, tokens_used INTEGER, model TEXT, cwd TEXT)"
+        )
+        db.execute(
+            "INSERT INTO threads VALUES (?, ?, ?, ?)",
+            (datetime.fromisoformat(f"{legacy_day}T12:00:00").timestamp(), 100, "gpt-demo", ""),
+        )
+
+    child_code = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from analyzer import reporter
+from loaders import codex_loader
+
+root = Path(sys.argv[1])
+real_write = reporter._write_year_ledger
+
+def paused_write(ledger):
+    print("ready", flush=True)
+    assert sys.stdin.readline().strip() == "continue"
+    real_write(ledger)
+
+with (
+    patch.object(reporter, "YEAR_LEDGER_PATH", root / "year_ledger.json"),
+    patch.object(codex_loader, "STATE_DB", root / "state_5.sqlite"),
+    patch.object(reporter, "_write_year_ledger", paused_write),
+):
+    reporter._read_year_ledger()
+"""
+    writer_code = """
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import patch
+from adapters.types import UsageEntry
+from analyzer import reporter
+from loaders import codex_loader
+
+root = Path(sys.argv[1])
+entry = UsageEntry(
+    timestamp=datetime.fromisoformat("2026-11-16T12:00:00").astimezone(),
+    session_id="new-session",
+    message_id="new-message",
+    request_id="",
+    model="gpt-demo",
+    input_tokens=50,
+    output_tokens=0,
+    cache_creation_tokens=0,
+    cache_read_tokens=0,
+    cost_usd=0.0,
+    project="example",
+    agent_id="codex",
+)
+with (
+    patch.object(reporter, "YEAR_LEDGER_PATH", root / "year_ledger.json"),
+    patch.object(codex_loader, "STATE_DB", root / "state_5.sqlite"),
+):
+    reporter.persist_year_entries([entry], date(2026, 11, 16))
+"""
+    reader = subprocess.Popen(
+        [sys.executable, "-B", "-c", child_code, str(tmp_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert reader.stdin is not None and reader.stdout is not None
+    writer: subprocess.Popen[str] | None = None
+    try:
+        assert reader.stdout.readline().strip() == "ready"
+        writer = subprocess.Popen(
+            [sys.executable, "-B", "-c", writer_code, str(tmp_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # While reader holds the file lock, writer must block instead of racing.
+        wait_done = threading.Event()
+
+        def _watch_writer() -> None:
+            assert writer is not None
+            writer.wait()
+            wait_done.set()
+
+        watcher = threading.Thread(target=_watch_writer, daemon=True)
+        watcher.start()
+        assert not wait_done.wait(0.25)
+
+        reader.stdin.write("continue\n")
+        reader.stdin.flush()
+        assert reader.wait(timeout=5) == 0
+        assert wait_done.wait(5)
+        assert writer.returncode == 0, writer.stderr.read() if writer.stderr else ""
+    finally:
+        if reader.poll() is None:
+            reader.kill()
+        if writer is not None and writer.poll() is None:
+            writer.kill()
+
+    saved = json.loads(ledger_path.read_text(encoding="utf-8"))["days"]
+    assert saved[legacy_day]["agent_tokens"] == {"codex": 100}
+    assert saved[new_day]["total_tokens"] == 50

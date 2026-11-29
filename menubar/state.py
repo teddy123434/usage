@@ -10,13 +10,15 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as datetime_time
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, cast
 
-from loaders import codex_loader, grok_loader, muse_loader
+from loaders import agy_loader, codex_loader, grok_loader, muse_loader
 from loaders.claude_paths import claude_config_dirs
 from loaders.claude_usage import PollOutcome, PollState
 from loaders.codex_paths import codex_home
@@ -93,6 +95,7 @@ def _bar_color(pct: float, brand: tuple[float, float, float]) -> tuple[float, fl
 class PeriodTotal:
     tokens: int = 0
     cost: float = 0.0
+    day: date | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -107,6 +110,9 @@ class QuotaRowState:
     reset_text_compact: str = ""
     reset_done: bool = False
     resets_at: float | None = None
+    empty_text: str | None = None
+    empty_seconds: float | None = None
+    empty_at: float | None = None
 
     # Keep percent unchanged for quota notifications; renderers use display_percent.
 
@@ -163,7 +169,11 @@ class PopoverState:
     status_text: str
     today_total: PeriodTotal
     yesterday_total: PeriodTotal
+    today_by_service: tuple[tuple[str, int], ...] = field(default=(), kw_only=True)
+    today_share_agy_tokens: int | None = field(default=None, kw_only=True)
     service_alerts: tuple[str, ...] = ()
+    # Card ids ("claude", "codex") behind service_alerts, for panels that react per card.
+    service_alert_cards: tuple[str, ...] = ()
     show_install_button: bool = False
     status_long: bool = False
     hide_claude: bool = False
@@ -186,6 +196,10 @@ class PopoverState:
     history_error: HistoryLoadErrorState | None = None
     refresh_status: tuple[str, bool] | None = None
     refresh_queued: bool = False
+    service_known_cards: tuple[str, ...] = ()
+    service_operational_cards: tuple[str, ...] = ()
+    totals_ready: bool = True
+    claude_account: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +445,20 @@ def app_history_source_scan(app: _HistoryApp) -> HistorySourceScan:
     return cast(HistorySourceScan, app._history_source_tracker.scan())
 
 
+class _HistoryEntries(list[UsageEntry]):
+    """Keep loader boundaries alongside the flat list shared by history consumers."""
+
+    def __init__(
+        self, entries: Iterable[UsageEntry] = (), source_ends: tuple[tuple[str, int], ...] = ()
+    ) -> None:
+        super().__init__(entries)
+        self.source_ends = source_ends
+
+    def extend_source(self, card: str, entries: Iterable[UsageEntry]) -> None:
+        self.extend(entries)
+        self.source_ends += ((card, len(self)),)
+
+
 def app_load_history_entries(
     app: _HistoryApp,
     *,
@@ -445,40 +473,46 @@ def app_load_history_entries(
         app._history_entries_cache is not None
         and app._history_entries_cache_fingerprint == fingerprint
     ):
-        return list(app._history_entries_cache)
+        cached = app._history_entries_cache
+        if isinstance(cached, _HistoryEntries):
+            return _HistoryEntries(cached, cached.source_ends)
+        return list(cached)
 
-    entries: list[UsageEntry] = []
+    entries = _HistoryEntries()
     error_key: str | None = None
     read_failures: list[Path] = []
     try:
-        entries.extend(
-            load_entries(hours_back=0, jsonl_paths=scan.claude_paths, read_failures=read_failures)
+        entries.extend_source(
+            "claude",
+            load_entries(hours_back=0, jsonl_paths=scan.claude_paths, read_failures=read_failures),
         )
     except Exception as exc:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("Claude project usage load failed", exc_info=True)
         error_key = _classify_history_load_error(exc)
     try:
-        entries.extend(codex_loader.load_entries(hours_back=0, jsonl_paths=scan.codex_paths))
+        entries.extend_source(
+            "codex", codex_loader.load_entries(hours_back=0, jsonl_paths=scan.codex_paths)
+        )
     except Exception as exc:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("Codex project usage load failed", exc_info=True)
         error_key = _classify_history_load_error(exc)
     try:
-        entries.extend(grok_loader.load_entries(hours_back=0))
+        entries.extend_source("grok", grok_loader.load_entries(hours_back=0))
     except Exception as exc:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("Grok project usage load failed", exc_info=True)
         error_key = _classify_history_load_error(exc)
     try:
-        entries.extend(muse_loader.load_entries(hours_back=0))
+        entries.extend_source("muse", muse_loader.load_entries(hours_back=0))
     except Exception as exc:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("Muse project usage load failed", exc_info=True)
         error_key = _classify_history_load_error(exc)
     app._history_load_error_key = error_key
     if error_key is None and not read_failures:
-        app._history_entries_cache = list(entries)
+        app._history_entries_cache = _HistoryEntries(entries, entries.source_ends)
         app._history_entries_cache_fingerprint = fingerprint
     return entries
 
@@ -702,6 +736,18 @@ def _codex_window_title(
     return _t(language, key)
 
 
+def _expired_codex_row(title: str, language: str) -> QuotaRowState:
+    """codex_loader zeroes a window whose reset has passed and clears its reset time."""
+    return QuotaRowState(
+        title=title,
+        percent=0.0,
+        percent_text=_t(language, "percent_used", value=_format_percent(0.0)),
+        reset_text=_t(language, "reset_done"),
+        color=_bar_color(0.0, CODEX_COLOR),
+        reset_done=True,
+    )
+
+
 def codex_rows(
     *,
     mock: bool,
@@ -799,7 +845,9 @@ def codex_rows(
         else _codex_window_title(rate_limits.seven_day_window_minutes, "weekly_label", language)
     )
     rows = (
-        _quota_row(
+        _expired_codex_row(session_title, language)
+        if rate_limits.five_hour_pct == 0.0 and rate_limits.five_hour_resets_at is None
+        else _quota_row(
             session_title,
             rate_limits.five_hour_pct,
             rate_limits.five_hour_resets_at,
@@ -808,7 +856,9 @@ def codex_rows(
             language,
             forecast_seconds=burn_rate_trackers["codex_session"].forecast_seconds(),
         ),
-        _quota_row(
+        _expired_codex_row(weekly_title, language)
+        if rate_limits.seven_day_pct == 0.0 and rate_limits.seven_day_resets_at is None
+        else _quota_row(
             weekly_title,
             rate_limits.seven_day_pct,
             rate_limits.seven_day_resets_at,
@@ -860,6 +910,7 @@ def build_popover_state(
     burn_rate_trackers: dict[str, BurnRateTracker],
     today_total: PeriodTotal,
     yesterday_total: PeriodTotal,
+    today_by_service: tuple[tuple[str, int], ...] = (),
     show_install_button: bool,
     hide_claude: bool,
     hide_codex: bool,
@@ -881,8 +932,10 @@ def build_popover_state(
         value=_status_message_value(outcome, "status_loading", language),
     )
 
+    claude_account = ""
     if outcome.state == PollState.SUCCESS and outcome.snapshot is not None:
         snapshot = outcome.snapshot
+        claude_account = snapshot.account_uuid or ""
         if snapshot.current_percent is not None:
             burn_rate_trackers["claude_session"].record(
                 snapshot.polled_at,
@@ -959,11 +1012,31 @@ def build_popover_state(
         and not hidden_services.get(service_status.service_name, False)
         and (service_alert_key := service_alert_keys.get(service_status.status)) is not None
     )
+    service_alert_cards = tuple(
+        service_status.service_name.lower()
+        for service_status in service_statuses
+        if service_status.is_abnormal
+        and not hidden_services.get(service_status.service_name, False)
+        and service_status.status in service_alert_keys
+    )
+    service_known_cards = tuple(
+        service_status.service_name.lower()
+        for service_status in service_statuses
+        if service_status.status != "unknown"
+        and not hidden_services.get(service_status.service_name, False)
+    )
+    service_operational_cards = tuple(
+        service_status.service_name.lower()
+        for service_status in service_statuses
+        if service_status.status == "operational"
+        and not hidden_services.get(service_status.service_name, False)
+    )
 
     return PopoverState(
         language=language,
         claude_session=claude_session,
         claude_weekly=claude_weekly,
+        claude_account=claude_account,
         codex_session=codex_rows[0],
         codex_weekly=codex_rows[1],
         agy_session=agy_rows[0],
@@ -993,7 +1066,12 @@ def build_popover_state(
         status_text=status_text,
         today_total=today_total,
         yesterday_total=yesterday_total,
+        today_by_service=today_by_service,
+        totals_ready=history_error is None,
         service_alerts=service_alerts,
+        service_alert_cards=service_alert_cards,
+        service_known_cards=service_known_cards,
+        service_operational_cards=service_operational_cards,
         show_install_button=show_install_button,
         status_long=status_long,
         hide_claude=hide_claude,
@@ -1034,13 +1112,12 @@ def _quota_row(
             color=_bar_color(pct, color),
         )
     time_to_reset = resets_at - now
+    empty_text: str | None = None
     warning_seconds: float | None = None
     if time_to_reset <= 0:
         reset_text = _t(language, "reset_done")
-        warning = False
     elif time_to_reset < 60:
         reset_text = _t(language, "reset_imminent")
-        warning = False
     else:
         if window_seconds is None:
             if (
@@ -1058,12 +1135,12 @@ def _quota_row(
                 forecast_seconds,
                 warning_max_seconds,
             )
-        warning = warning_seconds is not None
         if warning_seconds is not None:
+            empty_text = format_human_time(warning_seconds, language)
             reset_text = _t(
                 language,
                 "burn_warning",
-                empty=format_human_time(warning_seconds, language),
+                empty=empty_text,
                 reset=format_human_time(time_to_reset, language),
             )
         else:
@@ -1080,17 +1157,18 @@ def _quota_row(
         ),
         reset_text=reset_text,
         color=_bar_color(0.0 if time_to_reset <= 0 else pct, color),
-        warning=warning,
+        warning=empty_text is not None,
         available=True,
         reset_done=time_to_reset <= 0,
         resets_at=resets_at,
+        empty_text=empty_text,
+        empty_seconds=warning_seconds,
+        empty_at=(
+            round((now + warning_seconds) / 600) * 600 if warning_seconds is not None else None
+        ),
     )
-    if warning_seconds is not None:
-        row.reset_text_compact = _t(
-            language,
-            "burn_warning_compact",
-            empty=format_human_time(warning_seconds, language),
-        )
+    if empty_text is not None:
+        row.reset_text_compact = _t(language, "burn_warning_compact", empty=empty_text)
     return row
 
 
@@ -1226,6 +1304,7 @@ def _empty_state(language: str = "en") -> PopoverState:
         status_text=_t(language, "status_text", value=_t(language, "status_loading")),
         today_total=PeriodTotal(),
         yesterday_total=PeriodTotal(),
+        totals_ready=False,
         service_alerts=(),
         show_install_button=False,
         hide_claude=_hide_claude_enabled(),
@@ -1249,7 +1328,7 @@ def _error_state(message: str, mock: bool, language: str = "en") -> PopoverState
         "status_text",
         value=_t(language, "status_error", message=message),
     )
-    state.today_total = _today_total(mock)
+    state.today_total, state.today_by_service = _today_usage(mock)
     state.yesterday_total = _yesterday_total(mock)
     state.show_install_button = False
     return state
@@ -1259,32 +1338,86 @@ def _today_total(
     mock: bool = False,
     entries: list[UsageEntry] | None = None,
 ) -> PeriodTotal:
+    return _today_usage(mock, entries)[0]
+
+
+def _history_entries_with_source(
+    entries: list[UsageEntry],
+) -> Iterator[tuple[UsageEntry, str]]:
+    if isinstance(entries, _HistoryEntries):
+        remaining = iter(entries)
+        start = 0
+        for card, end in entries.source_ends:
+            for entry in islice(remaining, end - start):
+                yield entry, card
+            start = end
+        return
+
+    for entry in entries:
+        model = entry.model.rsplit("/", 1)[-1].lower()
+        if model.startswith(("gpt-", "codex")):
+            yield entry, "codex"
+        elif model.startswith("gemini"):
+            yield entry, "agy"
+        else:
+            service = model.split("-", 1)[0]
+            yield entry, service if service in ("claude", "grok", "muse") else ""
+
+
+def _today_usage(
+    mock: bool = False,
+    entries: list[UsageEntry] | None = None,
+) -> tuple[PeriodTotal, tuple[tuple[str, int], ...]]:
+    today = datetime.now().astimezone().date()
     if mock:
-        return PeriodTotal(tokens=50_193_442, cost=45.20)
+        return PeriodTotal(tokens=50_193_442, cost=45.20, day=today), (
+            ("claude", 34_865_000),
+            ("codex", 12_528_442),
+            ("agy", 2_800_000),
+        )
 
     try:
-        today = datetime.now().astimezone().date()
         start = datetime.combine(today, datetime_time.min).astimezone(UTC)
         end = datetime.combine(today + timedelta(days=1), datetime_time.min).astimezone(UTC)
         total_tokens = 0
         total_cost = 0.0
+        service_tokens: dict[str, int] = {}
 
-        all_entries = (
-            entries
-            if entries is not None
-            else list(load_entries(hours_back=24)) + codex_loader.load_entries(hours_back=24)
-        )
-        for entry in all_entries:
+        if entries is None:
+            fallback = _HistoryEntries()
+            fallback.extend_source("claude", load_entries(hours_back=24))
+            fallback.extend_source("codex", codex_loader.load_entries(hours_back=24))
+            entries = fallback
+        for entry, card in _history_entries_with_source(entries):
             if not start <= entry.timestamp < end:
                 continue
-            total_tokens += entry.total_tokens
+            tokens = entry.total_tokens
+            total_tokens += tokens
             total_cost += calculate_cost(entry)
+            if card:
+                service_tokens[card] = service_tokens.get(card, 0) + tokens
     except Exception:
         if os.environ.get("USAGE_DEBUG") == "1":
             logger.warning("today totals load failed", exc_info=True)
-        return PeriodTotal()
+        return PeriodTotal(), ()
 
-    return PeriodTotal(tokens=total_tokens, cost=total_cost)
+    breakdown = tuple((card, tokens) for card, tokens in service_tokens.items() if tokens > 0)
+    # An unclassified entry still counts toward the total, so omit an incomplete breakdown.
+    if sum(tokens for _, tokens in breakdown) != total_tokens:
+        breakdown = ()
+    return PeriodTotal(tokens=total_tokens, cost=total_cost, day=today), breakdown
+
+
+def _today_share_agy_tokens(day: date | None, *, mock: bool) -> int | None:
+    if day is None:
+        return None
+    if mock:
+        return 0  # Mock totals already include Antigravity.
+    return sum(
+        entry.total_tokens
+        for entry in agy_loader.load_entries(hours_back=48)
+        if entry.timestamp.astimezone().date() == day
+    )
 
 
 def _yesterday_total(

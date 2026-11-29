@@ -60,7 +60,7 @@ CODEX_CONFIG = setup_hook.CODEX_CONFIG
 # session. Off by default: enabled only via the menu toggle, never by self_heal.
 RESUME_HOOK_TARGET = Path(os.path.expanduser("~/.claude/usage-session-resume.py"))
 RESUME_PROMPT_SIDECAR = Path(os.path.expanduser("~/.claude/usage-resume-prompt.json"))
-RESUME_HOOK_VERSION = "1.13"
+RESUME_HOOK_VERSION = "1.17"
 RESUME_MATCHER = "startup|clear|resume"
 RESUME_LANGS = ("zh-TW", "zh-CN", "en", "ja", "ko")
 _RESUME_MARKER = "usage-session-resume"
@@ -74,7 +74,7 @@ _RESUME_DIAGNOSIS_CAUSE_KEYS = (
 )
 TERSE_HOOK_TARGET = Path(os.path.expanduser("~/.claude/usage-terse-mode.py"))
 TERSE_PROMPT_SIDECAR = Path(os.path.expanduser("~/.claude/usage-terse-prompt.json"))
-TERSE_HOOK_VERSION = "1.8"
+TERSE_HOOK_VERSION = "1.13"
 TERSE_MATCHER = "startup|clear"
 TERSE_LANGS = ("zh-TW", "zh-CN", "en", "ja", "ko")
 _TERSE_MARKER = "usage-terse-mode"
@@ -89,13 +89,13 @@ _FEATURES_HOOKS_REGEX = re.compile(r"(?m)^[ \t]*hooks\s*=\s*[A-Za-z0-9_]+")
 # terse hook. Re-injects a one-line nudge on every prompt so the terse style holds across a
 # long conversation. Claude Code only — Codex CLI has no UserPromptSubmit equivalent.
 TERSE_REMINDER_HOOK_TARGET = Path(os.path.expanduser("~/.claude/usage-terse-reminder.py"))
-TERSE_REMINDER_HOOK_VERSION = "1.3"
+TERSE_REMINDER_HOOK_VERSION = "1.4"
 TERSE_REMINDER_MATCHER = ""
 _TERSE_REMINDER_MARKER = "usage-terse-reminder"
 _TERSE_REMINDER_MARKERS = (_TERSE_REMINDER_MARKER, "usage_terse_reminder")
 # Independent, opt-in Claude Code UserPromptSubmit hook.
 QUOTA_AWARE_HOOK_TARGET = Path(os.path.expanduser("~/.claude/usage-quota-aware.py"))
-QUOTA_AWARE_HOOK_VERSION = "1.17"
+QUOTA_AWARE_HOOK_VERSION = "1.20"
 QUOTA_AWARE_MATCHER = ""
 _QUOTA_AWARE_MARKER = "usage-quota-aware"
 _QUOTA_AWARE_MARKERS = (_QUOTA_AWARE_MARKER, "usage_quota_aware")
@@ -306,6 +306,8 @@ def _write_resume_sidecar() -> None:
         lead = table.get("report_rw_inject_lead") or en.get("report_rw_inject_lead") or ""
         empty = table.get("report_rw_empty") or en.get("report_rw_empty") or ""
         uncommitted = table.get("report_rw_uncommitted") or en.get("report_rw_uncommitted") or ""
+        summary = table.get("report_rw_summary") or en.get("report_rw_summary") or ""
+        last_reply = table.get("report_rw_last_reply") or en.get("report_rw_last_reply") or ""
         resume_cost = table.get("report_rw_resume_cost") or en.get("report_rw_resume_cost") or ""
         diagnosis_reminder = (
             table.get("report_rw_diagnosis_reminder")
@@ -337,6 +339,8 @@ def _write_resume_sidecar() -> None:
                 "lead": lead,
                 "empty": empty,
                 "uncommitted": uncommitted,
+                "summary": summary,
+                "last_reply": last_reply,
                 "resume_cost": resume_cost,
                 "diagnosis_reminder": diagnosis_reminder,
                 "diagnosis_reminder_explain": diagnosis_reminder_explain,
@@ -527,7 +531,7 @@ def _copy_codex_terse_script() -> None:
     )
 
 
-def _setup_codex_terse() -> None:
+def _setup_codex_terse(*, copy_script: bool = True, register_entry: bool = True) -> None:
     """Install the terse hook into the user-global ~/.codex. No-op when config.toml can't be
     read — the [features] hooks flag is the gate, so without a readable config the hook
     wouldn't fire anyway. Stays silent: Codex is an opt-in add-on to the Claude toggle."""
@@ -539,7 +543,8 @@ def _setup_codex_terse() -> None:
     if data is None:
         print(_t("terse_codex_hooks_unreadable"))
         return
-    _copy_codex_terse_script()
+    if copy_script:
+        _copy_codex_terse_script()
 
     features = parsed.get("features")
     if not (isinstance(features, dict) and features.get("hooks") is True):
@@ -552,6 +557,8 @@ def _setup_codex_terse() -> None:
                 CODEX_CONFIG,
             )
 
+    if not register_entry:
+        return
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         hooks = {}
@@ -622,14 +629,12 @@ def _self_heal_codex_terse() -> None:
     script_missing = not CODEX_TERSE_HOOK_TARGET.exists()
     entry_missing = not _is_codex_terse_installed()
     old_version = _installed_codex_terse_version()
-    version_stale = CODEX_TERSE_HOOK_TARGET.exists() and setup_hook.is_older(
-        old_version, TERSE_HOOK_VERSION
-    )
+    replace_script = script_missing or setup_hook.is_older(old_version, TERSE_HOOK_VERSION)
 
-    if not (script_missing or entry_missing or version_stale or not hooks_enabled):
+    if not (replace_script or entry_missing or not hooks_enabled):
         return
 
-    _setup_codex_terse()
+    _setup_codex_terse(copy_script=replace_script, register_entry=entry_missing or replace_script)
     if script_missing or entry_missing or not hooks_enabled:
         parts: list[str] = []
         if script_missing:
@@ -856,15 +861,16 @@ def _self_heal_resume() -> None:
     _migrate_resume_matcher_if_needed()
     _migrate_resume_command_if_needed()
     missing = _missing_resume_artifacts()
+    detail = _resume_restore_context(missing) if missing else ""
+    old = _installed_resume_version()
+    replace_script = "script" in missing or setup_hook.is_older(old, RESUME_HOOK_VERSION)
+    if replace_script:
+        _copy_resume_script()
+    if replace_script or "sidecar" in missing:
+        _write_resume_sidecar()
     if missing:
-        detail = _resume_restore_context(missing)
-        _copy_resume_script()
-        _write_resume_sidecar()
         _append_self_heal_log("restore_resume_hook", detail)
-    elif setup_hook.is_older(_installed_resume_version(), RESUME_HOOK_VERSION):
-        old = _installed_resume_version()
-        _copy_resume_script()
-        _write_resume_sidecar()
+    elif replace_script:
         _append_self_heal_log("update_resume_hook", f"{old or 'unknown'} -> {RESUME_HOOK_VERSION}")
 
 
@@ -879,11 +885,11 @@ def _terse_sidecar_is_valid() -> bool:
     return isinstance(en, dict) and bool(en.get("instruction"))
 
 
-def _missing_terse_artifacts() -> list[str]:
+def _missing_terse_artifacts(*, validate_sidecar: bool = True) -> list[str]:
     missing: list[str] = []
     if not TERSE_HOOK_TARGET.exists():
         missing.append("script")
-    if not _terse_sidecar_is_valid():
+    if not TERSE_PROMPT_SIDECAR.exists() or (validate_sidecar and not _terse_sidecar_is_valid()):
         missing.append("sidecar")
     return missing
 
@@ -891,19 +897,20 @@ def _missing_terse_artifacts() -> list[str]:
 def _self_heal_terse_mode() -> None:
     if not is_terse_mode_enabled():
         return
-    missing = _missing_terse_artifacts()
-    if missing:
+    old = _installed_terse_version()
+    stale = setup_hook.is_older(old, TERSE_HOOK_VERSION)
+    newer = not stale and old is not None and setup_hook.is_older(TERSE_HOOK_VERSION, old)
+    # A newer hook may use a sidecar schema this installer cannot validate.
+    missing = _missing_terse_artifacts(validate_sidecar=not newer)
+    replace_script = "script" in missing or stale
+    if replace_script:
         _copy_terse_script()
+    if replace_script or "sidecar" in missing:
         _write_terse_sidecar()
+    if missing:
         _append_self_heal_log("restore_terse_hook", f"missing={','.join(missing)}")
-    else:
-        old = _installed_terse_version()
-        if setup_hook.is_older(old, TERSE_HOOK_VERSION):
-            _copy_terse_script()
-            _write_terse_sidecar()
-            _append_self_heal_log(
-                "update_terse_hook", f"{old or 'unknown'} -> {TERSE_HOOK_VERSION}"
-            )
+    elif replace_script:
+        _append_self_heal_log("update_terse_hook", f"{old or 'unknown'} -> {TERSE_HOOK_VERSION}")
     _self_heal_terse_reminder()
     _self_heal_codex_terse()
 
@@ -915,21 +922,22 @@ def _self_heal_terse_reminder() -> None:
     present but stale is replaced too, the same way the SessionStart hook is kept current."""
     script_missing = not TERSE_REMINDER_HOOK_TARGET.exists()
     entry_missing = not is_terse_reminder_enabled()
-    if script_missing or entry_missing:
+    old = _installed_terse_reminder_version()
+    replace_script = script_missing or setup_hook.is_older(old, TERSE_REMINDER_HOOK_VERSION)
+    if replace_script:
         _copy_terse_reminder_script()
+    if entry_missing:
         settings = _load_settings()
         _register_terse_reminder(settings)
         _save_settings(settings)
+    if script_missing or entry_missing:
         parts: list[str] = []
         if script_missing:
             parts.append("script")
         if entry_missing:
             parts.append("entry")
         _append_self_heal_log("restore_terse_reminder_hook", f"missing={','.join(parts)}")
-        return
-    old = _installed_terse_reminder_version()
-    if setup_hook.is_older(old, TERSE_REMINDER_HOOK_VERSION):
-        _copy_terse_reminder_script()
+    elif replace_script:
         _append_self_heal_log(
             "update_terse_reminder_hook",
             f"{old or 'unknown'} -> {TERSE_REMINDER_HOOK_VERSION}",
@@ -1262,6 +1270,21 @@ def _self_heal_statuslines() -> None:
         if isinstance(exc, KeyboardInterrupt):
             raise
         _debug_self_heal_failure("setup_codex", exc)
+
+    try:
+        from installer import codex_statusline, statusline_settings
+
+        if (
+            setup_hook.CODEX_CONFIG.is_file()
+            and statusline_settings._statusline_enabled()
+            and (not codex_statusline.is_setup() or codex_statusline.script_is_stale())
+            and codex_statusline.setup()
+        ):
+            _append_self_heal_log("setup_codex_provider", "installed or updated Codex provider")
+    except BaseException as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        _debug_self_heal_failure("setup_codex_provider", exc)
 
 
 def self_heal() -> None:

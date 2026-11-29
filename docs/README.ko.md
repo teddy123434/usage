@@ -8,7 +8,7 @@
 
 `usage`는 5시간 및 주간 한도를 macOS 메뉴 막대나 Windows 시스템 트레이에 표시하고, 한도에 가까워지면 빨간색으로 알려 줍니다. 긴 리팩터링 도중에 한도에 부딪혀서야 잔여량이 부족했다는 걸 알게 되는 건 난감한 일입니다. 이제 미리 확인할 수 있습니다. 실행할 명령도, 열 페이지도 없습니다.
 
-[繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [English](../README.md) · [日本語](README.ja.md) · 한국어 &nbsp;|&nbsp; [Discussions](https://github.com/aqua5230/usage/discussions) &nbsp;|&nbsp; [공식 사이트](https://aqua5230.github.io/usage/)
+[繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [English](../README.md) · [日本語](README.ja.md) · 한국어 &nbsp;|&nbsp; [Discussions](https://github.com/aqua5230/usage/discussions) &nbsp;|&nbsp; [공식 사이트](https://getusage.app/) &nbsp;|&nbsp; [블로그(영어)](https://getusage.app/blog/)
 
 [설치](#설치) · [기능](#제공-기능) · [사이드 패널](#claude-code-사이드-패널) · [테마](#테마-갤러리) · [비교](#비교) · [개인정보](#개인정보-보호와-데이터-소스) · [문제 해결](#문제-해결)
 
@@ -29,7 +29,7 @@
 - **컴퓨터에 이미 있는 데이터 읽기:** Claude Code, Codex, Grok CLI, Muse Code의 토큰과 비용은 로컬 로그에서 가져옵니다. Antigravity 할당량은 먼저 자체 CLI에서 가져오고(모델 호출 없음), 안 되면 CLI가 이미 저장해 둔 로그인 정보로 Google 공식 엔드포인트에서 가져옵니다. Muse 할당량은 먼저 모델을 호출하지 않는 `muse usage --json`(Muse 1.4.13부터 지원)을 실행해 가져오고, 읽지 못할 때만 빈 폴더에서 `muse exec`로 백그라운드 소규모 모델 호출을 실행합니다.
 - **token이 낭비되기 전에 경고:** Claude Code 상태 줄이 컨텍스트 창 비대화와 식은 prompt cache를 미리 알립니다. 배너는 Claude 또는 Codex의 장애를 표시합니다.
 - **Claude Code 내부 도우미:** 사이드 패널, 더 간결한 답변, 새 세션을 위한 진행 상황 인계, 할당량 인식 계획. 모두 선택 사항입니다.
-- **보고서와 16가지 테마:** token 추세와 비용을 보여주는 HTML 보고서, 그리고 선택할 수 있는 16가지 패널 테마.
+- **보고서와 19가지 테마:** token 추세와 비용을 보여주는 HTML 보고서, 그리고 선택할 수 있는 19가지 패널 테마.
 
 ## 설치
 
@@ -75,6 +75,8 @@ Codex를 사용한 적이 있다면 `usage`가 기록을 자동으로 가져옵�
 
 동일한 버튼은 Antigravity CLI와 Grok CLI가 설치되어 있을 때 해당 상태 줄도 함께 설정하며, 설치되어 있지 않으면 아무것도 기록하지 않습니다. 직접 설정해 둔 상태 줄은 먼저 백업되며 스위치를 끌 때 복원됩니다. 스위치는 **⚙ 설정 → Claude Code → 상태 표시줄로 사용량 동기화**에 있으며, 끄면 Claude 할당량이 더 이상 업데이트되지 않습니다.
 
+macOS와 Windows에서 Codex 0.172 이상을 쓰면 이 스위치는 usage를 Codex의 상태 줄 제공자로도 설정합니다. Codex 하단에 Claude Code와 같은 할당량, 세션 시간, 모델, 캐시, 컨텍스트가 표시됩니다. Codex는 제공자에게 한 줄만 주기 때문에 두 줄을 한 줄로 합쳤습니다. Codex의 실험 기능 「Custom status line」이 켜집니다. Codex의 `/statusline`에서 다른 제공자나 기본값을 고르면 usage는 그 선택을 건드리지 않습니다.
+
 설정이 완료되면 Claude Code 창 하단에 다음과 같은 상태 줄이 표시됩니다.
 
 <p align="center">
@@ -86,7 +88,7 @@ Codex를 사용한 적이 있다면 `usage`가 기록을 자동으로 가져옵�
 ### 화면 표시
 
 - **메뉴 막대 모니터:** 할당량이 한도에 가까워지면 빨간색으로 표시됩니다. 전체 세션, 주간, 프로젝트별 내역이 필요하면 클릭하세요. macOS 메뉴 막대에는 세션 사용률이 높은 도구를 최대 3개까지 Claude → Codex → Antigravity → Grok → Muse 순서로 표시하며, 패널에는 모두 표시합니다. 할당량을 다 쓰면 메뉴 막대와 상태 줄에 복구까지 남은 시간이 표시됩니다.
-- **Antigravity 카드:** 기본적으로 Gemini 풀을 표시합니다. `Gemini ⇄` 태그를 누를 때마다 별도의 Claude / GPT 풀과 Gemini 4 Argon 풀로 차례로 전환되며 선택이 기억됩니다. Argon은 주간 한도만 있습니다.
+- **Antigravity 카드:** 기본적으로 Gemini 풀을 표시합니다. `Gemini ⇄` 태그를 누르면 Gemini 풀과 Claude / GPT 풀 사이를 전환할 수 있습니다. 카드는 선택을 기억합니다. 각 풀에는 주간 한도와 5시간 한도가 있습니다. Gemini 4 Argon은 다른 Gemini 모델과 두 한도를 모두 공유합니다.
 - **Grok CLI 카드:** Grok CLI 로컬 디버그 로그에서 읽어온 주간 크레딧 비율입니다. 해당 token 역시 비용과 프로젝트 총계에 반영됩니다.
 - **Muse Code 카드:** 5시간(Session) 및 주간 할당량과 리셋 카운트다운을 표시합니다. 할당량 테마 15개 모두에서 지원하며, 메뉴 막대 항목과 선택 가능한 잔량 부족·소진·회복 알림을 제공합니다. Muse가 설치되지 않으면 자동으로 숨깁니다. 토큰과 비용은 계속 오늘 비용, 프로젝트 합계, 보고서, CLI에 반영됩니다.
 - **서비스 장애 경고:** Claude Code, Claude API 또는 Codex API에 장애나 성능 저하가 발생하면 공개 상태 페이지에서 읽어온 주황색/빨간색 경고 배너가 표시됩니다.
@@ -110,7 +112,9 @@ Codex를 사용한 적이 있다면 `usage`가 기록을 자동으로 가져옵�
 - **HTML 보고서:** 일간 및 주간 token 추세, 프로젝트 순위, 비용, 기여 히트맵이 포함된 Year in Review를 제공합니다. 완전히 오프라인에서 .html, .csv 또는 .png로 내보낼 수 있으며 프로젝트 이름 마스킹도 지원합니다. Claude Code에서 Codex나 Antigravity로 작업을 맡기면, 어떤 대화가 각 도구의 주간 할당량을 얼마나 썼는지도 보여 줍니다.
 - **터미널 통합:** `usage status --json`은 Claude Code, Codex, Antigravity, Grok, Muse 할당량을 Starship, tmux 또는 자체 스크립트에 전달합니다. [미리 준비된 스니펫](DEVELOPMENT.md#quota-status-for-other-tools-usage-status).
 - **AI 업데이트 일보:** 매일 공개되는 [웹 페이지](https://aqua5230.github.io/ai-updates/)에서 Claude Code, Codex, Antigravity, Grok Build, Muse Code, GitHub CLI 및 usage 자체의 변경 사항을 5개 언어의 알기 쉬운 요약으로 제공합니다.
-- **자유로운 레이아웃:** 패널을 원하는 위치로 드래그하고, 할당량 카드를 드래그해 순서를 바꾸며, **⚙ 설정 → 패널 전환**에서 16가지 테마를 전환할 수 있습니다. UI는 시스템 언어(번체 중국어, 간체 중국어, 영어, 일본어, 한국어)를 따릅니다. 할당량 카드가 4개 이상이면 모두 간결한 레이아웃으로 바뀌며, 3개 이하면 기존 레이아웃을 유지합니다.
+- **자유로운 레이아웃:** 패널을 원하는 위치로 드래그하고, 할당량 카드를 드래그해 순서를 바꾸며, **⚙ 설정 → 패널 전환**에서 19가지 테마를 전환할 수 있습니다. UI는 시스템 언어(번체 중국어, 간체 중국어, 영어, 일본어, 한국어)를 따릅니다. 할당량 카드가 4개 이상이면 모두 간결한 레이아웃으로 바뀌며, 3개 이하면 기존 레이아웃을 유지합니다.
+- **봉제 친구들 컬렉션:** 봉제 친구들 테마에는 숨은 친구 12명이 있습니다. 12월 1일부터 매주 한 명씩 잠금 해제되고, 다음에 패널을 열면 줄에 합류합니다. 만난 친구는 컬렉션 북에 모입니다.
+- **공유 카드(macOS):** 오늘의 사용량이나 찾은 숨은 친구를 이미지 카드로 만들어 Threads, X에 올리거나, 클립보드에 복사하거나, 다운로드 폴더에 저장할 수 있습니다. 사용량 카드에는 프로젝트 이름과 비용이 들어가지 않으며, 월드컵 2026을 제외한 모든 패널에서 쓸 수 있습니다.
 
 <details>
 <summary>임계값, 버전 및 세부 사항</summary>
@@ -123,7 +127,7 @@ Codex를 사용한 적이 있다면 `usage`가 기록을 자동으로 가져옵�
 - **Token 낭비 상태 점검:** 오염 디렉터리와 장황한 Bash 출력도 감지합니다.
 - **Linux:** CI가 Ubuntu에서 `usage setup`을 검증합니다.
 - **진행 상황 컨시어지:** 캐시가 만료될 만큼 오래 둔 대화를 `/resume`으로 다시 열면 다음 메시지에서 다시 보낼 토큰 수를 알려 주고 먼저 `/compact`를 권합니다.
-- **초보자 모드(macOS/Windows):** 전문 용어가 UI 언어로 입력창 위에 표시됩니다. 9를 누르면 "이해함"으로 표시됩니다. 건너뛴 용어는 1일, 3일, 7일 뒤에 다시 나옵니다. 이해한 용어는 7일, 21일, 60일 뒤에 객관식 한 문제로 다시 나오며(하루 최대 한 문제), 틀리면 그 용어는 다시 힌트로 돌아갑니다. `/terms`로 용어 기록을 열 수 있습니다. 용어 고르기는 Claude Code를 통해 Claude Haiku에 맡기며, 5시간 할당량이 90% 이상이면 자동으로 멈춥니다.
+- **초보자 모드(macOS/Windows):** 전문 용어가 UI 언어로 입력창 위에 표시됩니다. 4~6을 누르면 해당 용어만, 9를 누르면 세 개 모두 "이해함"으로 표시됩니다. 건너뛴 용어는 1일, 3일, 7일 뒤에 다시 나옵니다. 이해한 용어는 7일, 21일, 60일 뒤에 객관식 한 문제로 다시 나오며(하루 최대 한 문제), 틀리면 그 용어는 다시 힌트로 돌아갑니다. `/terms`로 용어 기록을 열 수 있습니다. 용어 고르기는 Claude Code를 통해 Claude Haiku에 맡기며, 5시간 할당량이 90% 이상이면 자동으로 멈춥니다.
 - **할당량 인식 모드(macOS/Windows):** 5시간 할당량이 80%, 90%, 95%를 넘거나 주간 할당량이 95%를 넘으면, Claude Code에 남은 양과 재설정 시각을 한 줄로 알려 줍니다. Claude Code, Codex, Antigravity, Muse를 모두 지원하며, 각 단계는 한 대화에서 한 번만 알리고, 경고했던 할당량이 재설정되면 Claude에게 한 번 알려 주며, 각 할당량과 모델 그룹을 별도로 처리하므로 소진된 할당량은 해당 모델에서 실행되는 작업에만 영향을 줍니다. Claude Code／Claude API 또는 Codex API 공식 서비스의 장애와 복구도 Claude에게 알리며, 대화마다 상태가 바뀔 때 한 번만 알려 줍니다. 대화가 시작될 때도 Claude에게 각 도구의 할당량을 간단히 요약해 줍니다. `/login`으로 계정을 바꾸면 이전 Claude Code 할당량 알림이 더 이상 적용되지 않는다고 Claude에게 한 번 알려 줍니다. 최근 7일 이내에 등장한 새 모델과 Antigravity 모델 그룹, 그리고 가격표에 등록되어 있는지도 대화마다 한 번씩 Claude에게 알려 줍니다.
 - **5시간 타이머 자동 시작:** Claude는 Haiku, Antigravity는 Gemini 3.8 Flash Low, Codex는 가장 저렴한 모델을 사용합니다. 소모되는 할당량은 무시할 수 있는 수준입니다. Claude와 Codex로 보내는 메시지는 직접 설정한 훅을 실행하지 않으며 `claude --resume`과 `codex resume` 목록에도 남지 않습니다.
 - **패널:** 다른 앱으로 포커스가 이동해도 사라지지 않으며, 메뉴 막대 아이콘을 다시 클릭하거나 Esc 키를 눌러야 닫힙니다. 카드 순서는 할당량 카드가 있는 모든 테마(World Cup 2026 제외)에서 공유되며 다시 시작해도 유지됩니다.
@@ -165,31 +169,34 @@ Claude Code를 떠나지 않고 사용량, 다른 대화, 백그라운드 작업
 
 ## 테마 갤러리
 
-UI에서 직접 **16가지 시각 테마**를 전환하세요.
+UI에서 직접 **19가지 시각 테마**를 전환하세요.
 
 <p align="center">
-  <img src="classic.en.png" width="24%" alt="Classic 테마" />
-  <img src="matrix.en.png" width="24%" alt="Matrix 테마" />
-  <img src="win95.en.png" width="24%" alt="Windows 95 테마" />
-  <img src="newspaper.en.png" width="24%" alt="Newspaper 테마" />
+  <img src="classic.en.png" width="24%" align="top" alt="Classic 테마" />
+  <img src="matrix.en.png" width="24%" align="top" alt="Matrix 테마" />
+  <img src="win95.en.png" width="24%" align="top" alt="Windows 95 테마" />
+  <img src="newspaper.en.png" width="24%" align="top" alt="Newspaper 테마" />
 </p>
 
 <details>
-<summary>다른 12가지 테마 보기</summary>
+<summary>다른 15가지 테마 보기</summary>
 
 <p align="center">
-  <img src="cloud_observation.en.png" width="24%" alt="Cloud Observation 테마" />
-  <img src="aquarium.en.png" width="24%" alt="Aquarium 테마" />
-  <img src="prism_arcade.en.png" width="24%" alt="Prism Arcade 테마" />
-  <img src="stained_glass.en.png" width="24%" alt="Stained Glass 테마" />
-  <img src="origami.en.png" width="24%" alt="Origami 테마" />
-  <img src="black_hole.en.png" width="24%" alt="Black Hole 테마" />
-  <img src="world_cup.en.png" width="24%" alt="World Cup 2026 테마" />
-  <img src="lepidoptera.en.png" width="24%" alt="Lepidoptera 테마" />
-  <img src="migration.en.png" width="24%" alt="철새 이동 테마" />
-  <img src="catppuccin.en.png" width="24%" alt="Catppuccin 테마" />
-  <img src="sketchbook.en.png" width="24%" alt="손그림 노트 테마" />
-  <img src="heart_monitor.en.png" width="24%" alt="심전도 모니터 테마" />
+  <img src="cloud_observation.en.png" width="24%" align="top" alt="Cloud Observation 테마" />
+  <img src="aquarium.en.png" width="24%" align="top" alt="Aquarium 테마" />
+  <img src="prism_arcade.en.png" width="24%" align="top" alt="Prism Arcade 테마" />
+  <img src="stained_glass.en.png" width="24%" align="top" alt="Stained Glass 테마" />
+  <img src="origami.en.png" width="24%" align="top" alt="Origami 테마" />
+  <img src="black_hole.en.png" width="24%" align="top" alt="Black Hole 테마" />
+  <img src="world_cup.en.png" width="24%" align="top" alt="World Cup 2026 테마" />
+  <img src="lepidoptera.en.png" width="24%" align="top" alt="Lepidoptera 테마" />
+  <img src="migration.en.png" width="24%" align="top" alt="철새 이동 테마" />
+  <img src="catppuccin.en.png" width="24%" align="top" alt="Catppuccin 테마" />
+  <img src="sketchbook.en.png" width="24%" align="top" alt="손그림 노트 테마" />
+  <img src="heart_monitor.en.png" width="24%" align="top" alt="심전도 모니터 테마" />
+  <img src="maple.en.png" width="24%" align="top" alt="단풍 노을 테마" />
+  <img src="felt.en.png" width="24%" align="top" alt="봉제 친구들 테마" />
+  <img src="skyline.en.png" width="24%" align="top" alt="스카이라인 테마" />
 </p>
 
 </details>
@@ -217,7 +224,7 @@ UI에서 직접 **16가지 시각 테마**를 전환하세요.
 
 ## Windows 지원
 
-Windows에서도 핵심 기능을 모두 네이티브로 사용할 수 있습니다: macOS와 동일한 16가지 테마를 갖춘 시스템 트레이 UI, Claude Code 상태 줄 hook, Codex 기록 분석이 모두 네이티브로 작동합니다. 시스템 트레이 UI에는 Microsoft Edge WebView2 Runtime이 필요하며, 보통 Windows 10과 11에 이미 포함되어 있습니다.
+Windows에서도 핵심 기능을 모두 네이티브로 사용할 수 있습니다: macOS와 동일한 19가지 테마를 갖춘 시스템 트레이 UI, Claude Code 상태 줄 hook, Codex 기록 분석이 모두 네이티브로 작동합니다. 시스템 트레이 UI에는 Microsoft Edge WebView2 Runtime이 필요하며, 보통 Windows 10과 11에 이미 포함되어 있습니다.
 
 <details>
 <summary>트레이 아이콘, 작업 표시줄 라벨 및 기타 차이점</summary>
@@ -249,7 +256,7 @@ Windows에서도 핵심 기능을 모두 네이티브로 사용할 수 있습니
 - **로컬 로그:** Claude Code, Codex, Grok CLI, Muse Code 토큰과 비용 수치는 컴퓨터의 로컬 로그 파일에서 읽습니다. 그 내용은 절대 업로드되지 않습니다.
 - **Claude Desktop:** Claude Code CLI나 상태 줄이 없어도 Claude 데스크톱을 열어 두면 `usage`가 로컬 플랜 사용 기록을 읽습니다. 쿠키, 로그인 토큰, API 호출이 필요하지 않습니다. 재설정 시간은 로컬 캐시에서 확인될 때만 표시되며 결코 추정하지 않습니다.
 - **Antigravity**는 실제로 사용하는 경우에만 네트워크 연결이 필요합니다: 할당량은 먼저 `agy -p /usage`(모델 호출 없음)로 Antigravity CLI에서 가져오고, 실패할 때만 Antigravity CLI가 로그인 후 저장한 OAuth 자격 증명으로 Google의 공식 할당량 엔드포인트에 조회해 가져옵니다——CLI 버전에 따라 macOS 키체인, Windows 자격 증명 관리자, 또는 로컬 token 파일에서 읽습니다. `usage`는 그 자격 증명을 다시 쓰지 않으며, 갱신된 access token도 메모리에만 보관합니다. 이 호출 자체는 할당량 메타데이터를 읽습니다.
-- **Muse 할당량:** Muse는 로컬에 할당량 파일을 저장하지 않습니다. `usage`는 먼저 모델을 호출하지 않는 `muse usage --json`(Muse 1.4.13부터 지원)을 실행해 반환된 할당량을 `~/.usage/muse_quota.json`에 저장합니다. 읽을 수 없을 때만 빈 폴더에서 `--no-session-log`와 함께 Muse 자체 로그인으로 `muse exec`를 실행하며, 이때 Muse에 연결해 작은 모델 호출을 수행하므로 Muse 할당량을 조금 사용합니다. Muse가 설치되어 있고 대화가 있으면 첫 스냅샷을 가져옵니다. 이후에는 스냅샷이 30분을 넘었고 더 새로운 Muse 대화가 있을 때만 실행합니다. 실패 후에는 최소 30분을 기다리고 새로운 Muse 사용이 있어야 다시 시도합니다. ‘섹션 숨기기’에서 Muse 카드를 숨길 수 있습니다.
+- **Muse 할당량:** Muse는 로컬에 할당량 파일을 저장하지 않습니다. `usage`는 먼저 모델을 호출하지 않는 `muse usage --json`(Muse 1.4.13부터 지원)을 실행해 반환된 할당량을 `~/.usage/muse_quota.json`에 저장합니다. 읽을 수 없을 때만 빈 폴더에서 `--no-session-log`와 함께 Muse 자체 로그인으로 `muse exec`를 실행하며, 이때 Muse에 연결해 작은 모델 호출을 수행하므로 Muse 할당량을 조금 사용합니다. Muse가 설치되어 있고 대화가 있으면 첫 스냅샷을 가져옵니다. 스냅샷이 5분을 넘으면 최대 5분에 한 번 `muse usage --json`을 다시 실행합니다. `muse exec`로 대체하는 것은 스냅샷이 30분을 넘었고 더 새로운 Muse 대화가 있을 때뿐입니다. `muse exec`가 실패한 뒤에는 최소 30분을 기다리고 새로운 Muse 사용이 있어야 다시 시도합니다. `muse usage --json`이 계정에 구독 할당량이 없다고 알리면 `usage`는 스냅샷을 삭제하고 카드가 사라집니다. ‘섹션 숨기기’에서 Muse 카드를 숨길 수 있습니다.
 - **기타 백그라운드 네트워크 활동:** 장애를 알리기 위한 Claude와 Codex의 공개 상태 페이지, 비용 추정을 위한 공개 모델 가격표(오프라인에서는 내장 가격 사용), 그리고 가끔 GitHub에서 새 버전을 확인하는 작업입니다.
 - **초보자 모드**는 켰을 때만 네트워크를 사용합니다: 본인의 Claude Code 로그인으로 Claude Code의 최신 답변을 Claude Haiku에 보내 용어를 고릅니다. 용어 목록은 `~/.usage/glossary.json`에 보관됩니다.
 - **장기 기록:** Claude Code는 기본적으로 30일보다 오래된 대화 기록을 삭제합니다. 앱이 실행 중이면 `usage`가 6시간마다 일별 합계를 `~/.usage/usage_snapshot.json`과 `~/.usage/year_ledger.json`에 저장하므로 리포트에서 이전 날짜도 볼 수 있습니다. 이 파일은 내 컴퓨터에만 저장됩니다. 새 컴퓨터로 옮길 때는 `~/.usage/` 폴더 전체도 함께 복사하세요.
@@ -257,9 +264,9 @@ Windows에서도 핵심 기능을 모두 네이티브로 사용할 수 있습니
 <details>
 <summary>Claude Desktop 할당량을 읽는 방법</summary>
 
-Claude Code 한도 파일이 없을 때 `usage`는 Claude Desktop의 로컬 `plan-usage-history.json`을 읽습니다(Windows Microsoft Store 설치 포함). 로컬 Chromium 블록 파일 HTTP 캐시에 최신 응답이 있고 조직이 일치하면 `usage`는 정확한 세션 및 주간 재설정 시간도 읽습니다. 최신 캐시를 지연된 기록보다 우선하며 이전 캐시는 비율이 일치해야 합니다. 캐시가 없거나 형식 미지원, 만료 또는 데이터 불일치이면 카운트다운을 알 수 없음으로 유지합니다.
+Claude Code 한도 파일이 없을 때 `usage`는 Claude Desktop의 로컬 `plan-usage-history.json`을 읽습니다(Windows Microsoft Store 설치 포함). 로컬 Chromium HTTP 캐시에 최신 응답이 있고 조직이 일치하면 `usage`는 정확한 세션 및 주간 재설정 시간도 읽습니다. Chromium의 두 가지 캐시 형식(블록 파일 캐시와 현재 macOS용 Desktop이 쓰는 심플 캐시)을 모두 읽습니다. 기록 파일이 없으면 이 캐시만으로 한도를 읽지만, Claude Code에 로그인된 조직의 2시간 이내 응답만 사용합니다. 최신 캐시를 지연된 기록보다 우선하며 이전 캐시는 비율이 일치해야 합니다. 캐시가 없거나 형식 미지원, 만료 또는 데이터 불일치이면 카운트다운을 알 수 없음으로 유지합니다.
 
-데스크톱 샘플은 보통 5~15분마다 갱신됩니다. 패널에 데이터 경과 시간을 표시하며, 30분 이후에는 오래된 데이터로 표시하고 2시간 이후에는 표시하지 않습니다. 가장 최근 조직 기록을 사용하며 사용자 지정 프로필은 검색하지 않습니다. 이 한도 캐시에는 프로젝트별 토큰 수가 없습니다. 데스크톱 세션이 `~/.claude/projects/`에 호환되는 Claude Code 로그도 기록하면 기존 프로젝트 및 토큰 보고서에 집계됩니다.
+데스크톱 샘플은 보통 5~15분마다 갱신됩니다. 패널에 데이터 경과 시간을 표시하며, 30분 이후에는 오래된 데이터로 표시하고 2시간 이후에는 표시하지 않습니다. Claude Code에 로그인되어 있으면 그 조직의 기록만 사용하고, 아니면 가장 최근 기록을 사용합니다. 사용자 지정 프로필은 검색하지 않습니다. 이 한도 캐시에는 프로젝트별 토큰 수가 없습니다. 데스크톱 세션이 `~/.claude/projects/`에 호환되는 Claude Code 로그도 기록하면 기존 프로젝트 및 토큰 보고서에 집계됩니다.
 
 </details>
 

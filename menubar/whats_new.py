@@ -8,25 +8,33 @@
 
 from __future__ import annotations
 
+import webbrowser
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from menubar import notice_panel
 from updates.checker import ReleaseInfo
 from updates.release_notes import alert_release_notes
 from updates.whats_new import start_notice
 from usage_common.i18n import _t
 
+_OPEN_NOTES = notice_panel.FIRST_BUTTON + 1
+
 
 def show_notice(release: ReleaseInfo, language: str) -> bool:
     from menubar.app import UPDATE_ALERT_BODY_LIMIT
-    from menubar.chrome import _make_alert
 
-    alert = _make_alert()
-    alert.setMessageText_(_t(language, "whats_new_title", version=release.version))
-    alert.setInformativeText_(alert_release_notes(release.body, language, UPDATE_ALERT_BODY_LIMIT))
-    alert.addButtonWithTitle_(_t(language, "whats_new_ok"))
-    alert.addButtonWithTitle_(_t(language, "whats_new_open"))
-    return int(alert.runModal()) == 1001
+    def choose(choice: int) -> None:
+        if choice == _OPEN_NOTES:
+            webbrowser.open(release.html_url)
+
+    notice_panel.present(
+        _t(language, "whats_new_title", version=release.version),
+        alert_release_notes(release.body, language, UPDATE_ALERT_BODY_LIMIT),
+        [_t(language, "whats_new_ok"), _t(language, "whats_new_open")],
+        choose,
+    )
+    return False  # The panel opens the notes itself when its button is clicked.
 
 
 def _dispatch(callback: Callable[[], None]) -> None:

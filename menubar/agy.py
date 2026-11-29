@@ -46,6 +46,7 @@ AGY_SESSION_FORECAST_MIN_SPAN_SECONDS = 15 * 60
 AGY_WEEKLY_FORECAST_MIN_SPAN_SECONDS = 30 * 60
 AGY_WEEKLY_WARNING_MAX_SECONDS = 24 * 3600
 _last_quota: AgyQuotaResult | None = None
+_tracked_group: str | None = None  # the group the burn-rate trackers hold samples for
 
 
 @dataclass(slots=True)
@@ -110,6 +111,13 @@ def project_quota(
         except (TypeError, ValueError):
             pass
         else:
+            global _tracked_group
+            if selected.name != _tracked_group:
+                # Another pool's samples would read as a sudden burn (e.g. after Argon merged
+                # into the Gemini pool and an "argon" preference fell back to Gemini).
+                burn_rate_trackers["agy_session"] = BurnRateTracker()
+                burn_rate_trackers["agy_weekly"] = BurnRateTracker()
+                _tracked_group = selected.name
             session_tracker = burn_rate_trackers["agy_session"]
             weekly_tracker = burn_rate_trackers["agy_weekly"]
             if selected.five_hour is not None and (
@@ -321,7 +329,7 @@ def _window_row(
         )
     remaining = _remaining_percent(window)
     used = 100.0 - remaining
-    warning = False
+    empty_text: str | None = None
     warning_seconds: float | None = None
     reset_done = window.resets_in_minutes is not None and window.resets_in_minutes <= max(
         0, age_minutes
@@ -354,12 +362,12 @@ def _window_row(
                 forecast_seconds,
                 warning_max_seconds,
             )
-        warning = warning_seconds is not None
         if warning_seconds is not None:
+            empty_text = format_human_time(warning_seconds, language)
             reset_text = _t(
                 language,
                 "burn_warning",
-                empty=format_human_time(warning_seconds, language),
+                empty=empty_text,
                 reset=format_human_time(time_to_reset, language),
             )
         else:
@@ -374,7 +382,7 @@ def _window_row(
         percent_text=_t(language, "percent_used", value=_format_percent(used)),
         reset_text=reset_text,
         color=_bar_color(used, AGY_COLOR),
-        warning=warning,
+        warning=empty_text is not None,
         available=True,
         reset_done=reset_done,
         resets_at=(
@@ -383,6 +391,8 @@ def _window_row(
             if window.resets_in_minutes is not None
             else None
         ),
+        empty_text=empty_text,
+        empty_seconds=warning_seconds,
     )
 
 

@@ -27,6 +27,7 @@ import quota.agy_window_keeper as agy_window_keeper
 import quota.codex_window_keeper as codex_window_keeper
 import quota.window_keeper as window_keeper
 from analyzer import diagnosis_snapshot, history_persist
+from installer.setup_hook import _atomic_write_text
 from installer.statusline_settings import _statusline_enabled, _toggle_statusline_settings
 from loaders import codex_loader, grok_loader, muse_loader
 from loaders.claude_usage import ClaudeUsageClient, PollState
@@ -51,6 +52,7 @@ from menubar.prefs import (
     _save_quota_card_order,
     _window_keeper_enabled,
     toggle_quota_threshold,
+    visible_notification_events,
 )
 from menubar.quota_countdown import _quota_countdown
 from panels.catalog import PANEL_SPECS
@@ -69,6 +71,7 @@ from usage_common.app_version import current_version as _current_version
 from usage_common.i18n import _t
 from usage_common.prefs import _load_preferences, _save_preferences
 from usage_common.pricing import calculate_cost
+from usage_common.site_links import blog_url
 from usage_common.usage_lang import detect_lang
 from wintray import login_item as win_login_item
 from wintray import menu as wintray_menu
@@ -161,7 +164,7 @@ UPDATE_ALERT_BODY_LIMIT = 2000
 # szTip is 128 WCHARs including the terminator; pystray raises ValueError past that.
 TOOLTIP_MAX_LENGTH = 127
 PANEL_WIDTH = 380
-# Abnormal exits reuse one dir; pywebview private mode deletes on clean exit: subdir, never ~/.usage
+# Keep the Edge profile between launches so the panel's localStorage survives.
 _WEBVIEW_STORAGE_DIR = Path.home() / ".usage" / "webview"
 _TOAST_AUMID = "com.lollapalooza.usage"
 _TOAST_OPEN_PANEL_ACTION = "open_panel"
@@ -211,6 +214,8 @@ _RPC_E_CHANGED_MODE = -2147417850
 
 JS_SHIM = """
 <script>
+// The shared panels read this to hide what needs the macOS app, such as sharing.
+window.usageHost = "windows";
 window.webkit = window.webkit || {};
 window.webkit.messageHandlers = window.webkit.messageHandlers || {};
 window.webkit.messageHandlers.usage = {
@@ -693,6 +698,14 @@ def panel_html(filename: str) -> str:
     return _without_power_glyph(html.replace(marker, f"{marker}\n{JS_SHIM}", 1))
 
 
+def _panel_url(filename: str) -> str:
+    # NavigateToString is limited to 2 MB. WebView2 scopes localStorage for
+    # file URLs to the document, so keep a stable path for each theme.
+    path = _WEBVIEW_STORAGE_DIR.parent / "usage-panels" / f"usage-{filename}"
+    _atomic_write_text(path, panel_html(filename))
+    return path.as_uri()
+
+
 def _active_panel_id() -> str:
     panel_ids = {panel[0] for panel in WINDOWS_PANELS}
     value = _load_preferences().get("usage.activePanelId", "classic")
@@ -859,6 +872,7 @@ class _WindowsTrayController:
             status_text=_t(self.language, "status_text", value=_t(self.language, "status_loading")),
             today_total=menubar_state.PeriodTotal(),
             yesterday_total=menubar_state.PeriodTotal(),
+            totals_ready=False,
             hide_claude=_hide_claude_enabled(),
             hide_codex=_hide_codex_enabled(),
             hide_agy=_hide_agy_enabled(),
@@ -866,8 +880,9 @@ class _WindowsTrayController:
             card_order=_quota_card_order(),
         )
 
-    def panel_filename(self) -> str:
-        return next(item[2] for item in WINDOWS_PANELS if item[0] == self.active_panel_id)
+    def panel_filename(self, panel_id: str | None = None) -> str:
+        selected = self.active_panel_id if panel_id is None else panel_id
+        return next(item[2] for item in WINDOWS_PANELS if item[0] == selected)
 
     def panel_height(self) -> int:
         return self._content_height or PANEL_HEIGHTS[self.active_panel_id]
@@ -1662,7 +1677,7 @@ class _WindowsTrayController:
         grok = grok_result.projection or menubar_grok.fallback_projection(self.language)
         measure("grok_load", started_at)
         muse_result = menubar_muse.load_refresh_result(
-            self.language, allow_probe=not _hide_muse_enabled()
+            self.language, allow_paid_probe=not _hide_muse_enabled()
         )
         muse = muse_result.projection or menubar_muse.fallback_projection(self.language)
         started_at = time.monotonic() if debug_timing else 0.0
@@ -1786,6 +1801,9 @@ class _WindowsTrayController:
         # that window is absent, rather than temporarily missing its quota.
         if self.tray_provider == "codex" and not row.title and row.percent is None:
             row = self.latest_state.codex_weekly
+        # Weekly-only Claude plans have no 5-hour window, as the macOS menu bar handles.
+        elif self.tray_provider == "claude" and row.percent is None:
+            row = self.latest_state.claude_weekly
         return row.display_percent if row.available else None
 
     def _tray_countdown(self) -> str | None:
@@ -1920,6 +1938,7 @@ class _WindowsTrayController:
         self.window.show()
 
     def switch_panel(self, panel_id: str) -> None:
+        url = _panel_url(self.panel_filename(panel_id))
         self.active_panel_id = panel_id
         # Deliberately keep the previous panel's measured height instead of
         # resetting to None: on_loaded() clamps the window to fit before the
@@ -1932,7 +1951,7 @@ class _WindowsTrayController:
         # worker, so refresh this field from the shared preferences before the
         # next theme receives that state.
         self.latest_state.card_order = _quota_card_order()
-        self.window.load_html(panel_html(self.panel_filename()))
+        self.window.load_url(url)
 
     def _deferred_switch_panel(self, panel_id: str) -> None:
         self._switch_pending = False
@@ -1959,8 +1978,13 @@ class _WindowsTrayController:
         except OSError as exc:
             self._message_box(_t(self.language, "launch_at_login_failed", error=str(exc)))
 
-    def open_ai_daily(self, _icon: Any = None, _item: Any = None) -> None:
-        webbrowser.open("https://aqua5230.github.io/ai-updates/")
+    def open_blog(self, _icon: Any = None, _item: Any = None) -> None:
+        webbrowser.open(blog_url(self.language))
+
+    def report_issue(self, _icon: Any = None, _item: Any = None) -> None:
+        from usage_common.issue_report import open_issue_report
+
+        open_issue_report(self.language, self.active_panel_id)
 
     def toggle_hide_section(self, preference_key: str) -> None:
         preferences = _load_preferences()
@@ -2157,19 +2181,18 @@ class _WindowsTrayController:
                     "codex_weekly": quota_reading(state.codex_weekly),
                     "agy_session": quota_reading(state.agy_session, state.agy_stale is None),
                     "agy_weekly": quota_reading(state.agy_weekly, state.agy_stale is None),
-                    "muse_session": (
-                        state.muse_session.display_percent,
-                        state.muse_session.available and state.muse_stale is None,
-                    ),
-                    "muse_weekly": (
-                        state.muse_weekly.display_percent,
-                        state.muse_weekly.available and state.muse_stale is None,
-                    ),
+                    "muse_session": quota_reading(state.muse_session, state.muse_stale is None),
+                    "muse_weekly": quota_reading(state.muse_weekly, state.muse_stale is None),
                 },
-                {"agy_session": state.agy_group_name, "agy_weekly": state.agy_group_name},
+                {
+                    "claude_session": state.claude_account,
+                    "claude_weekly": state.claude_account,
+                    "agy_session": state.agy_group_name,
+                    "agy_weekly": state.agy_group_name,
+                },
             )
             if _quota_notifications_enabled() and not self.mock:
-                for event in events:
+                for event in visible_notification_events(events):
                     self._send_quota_notification(event, state)
         except Exception:
             if os.environ.get("USAGE_DEBUG") == "1":
@@ -2433,8 +2456,8 @@ class _WindowsTrayController:
                     "hide_muse_section",
                 }:
                     self.toggle_hide_section(preference_key)
-            elif action == "open_ai_daily":
-                self.open_ai_daily()
+            elif action == "open_blog":
+                self.open_blog()
             elif action == "reset_panel_position":
                 self.reset_panel_position()
             elif action == "refresh":
@@ -2459,6 +2482,8 @@ class _WindowsTrayController:
                 threading.Thread(target=self._toggle_statusline, daemon=True).start()
             elif action == "check_update":
                 self.check_update()
+            elif action == "report_issue":
+                self.report_issue()
             elif action == "quit":
                 self.quit()
             return None
@@ -2505,6 +2530,7 @@ class _WindowsTrayController:
                 session_hooks._migrate_bundled_python_commands_if_needed()
                 statusline_settings._sync_agy_statusline(True)
                 statusline_settings._sync_grok_statusline(True)
+                statusline_settings._sync_codex_provider(True)
         except (SystemExit, Exception) as exc:
             if not isinstance(exc, SystemExit) or exc.code:
                 self._message_box(f"{_t(self.language, 'statusline_action_failed')}\n\n{exc}")
@@ -2776,7 +2802,7 @@ def run_app(
     controller = _WindowsTrayController(mock, interval)
     window = webview.create_window(
         "usage",
-        html=panel_html(controller.panel_filename()),
+        url=_panel_url(controller.panel_filename()),
         js_api=_JSApi(controller),
         width=PANEL_WIDTH,
         height=controller.panel_height(),
@@ -2801,6 +2827,7 @@ def run_app(
         webview.start(
             gui="edgechromium",
             debug=os.environ.get("USAGE_DEBUG") == "1",
+            private_mode=False,
             storage_path=str(_WEBVIEW_STORAGE_DIR),
         )
     finally:

@@ -131,7 +131,7 @@ def windows_menu_model(panels: tuple[Panel, ...]) -> tuple[MenuEntry, ...]:
         ),
     )
     return (
-        MenuCommand("panel_ai_daily", "open_ai_daily"),
+        MenuCommand("panel_blog", "open_blog"),
         MenuSeparator(_PANEL_ONLY),
         MenuGroup("switch_panel", panel_choices),
         MenuGroup("hide_sections_menu", hidden_sections),
@@ -186,6 +186,7 @@ def windows_menu_model(panels: tuple[Panel, ...]) -> tuple[MenuEntry, ...]:
         ),
         MenuSeparator(_PANEL_ONLY),
         MenuCommand("check_update", "check_update"),
+        MenuCommand("report_issue", "report_issue", surfaces=_BOTH),
         MenuCommand(
             "reset_panel_position",
             "reset_panel_position",

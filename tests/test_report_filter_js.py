@@ -9,6 +9,7 @@ import pytest
 
 from ui.report_daily_chart import REPORT_DAILY_CHART_JS
 from ui.report_filter import REPORT_FILTER_JS
+from ui.report_scripts import REPORT_JS_TEMPLATE
 
 NODE = shutil.which("node")
 
@@ -1186,3 +1187,223 @@ assert.equal(noMissing.appendix.querySelector('.missing-usage-section'), null);
     path = tmp_path / "missing-ranges.cjs"
     path.write_text(script, encoding="utf-8")
     subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_previous_period_requires_token_history_from_its_start(tmp_path: Path) -> None:
+    prefix = NODE_HARNESS.split("const cube = {", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += r"""
+const cube = {
+  today: '2026-10-31',
+  dates: ['2026-10-01', '2026-10-07', '2026-10-14'],
+  claude_activity_dates: ['2026-10-01'],
+  agents: [{id: 'claude-code', name: 'Claude Code'}],
+  models: [{name: 'priced', cost_known: true}],
+  projects: ['demo'],
+  rows: [[1, 0, 0, 0, 100, 0, 0, 0, 1, 1], [2, 0, 0, 0, 200, 0, 0, 0, 2, 1]],
+};
+const env = run(makeEnvironment(cube, {}, false, [], true));
+const api = window.usageReportFilter;
+const partial = api.applyBounds({from: '2026-10-08', to: '2026-10-14'});
+assert.equal(partial.previousTokens, 100);
+assert.equal(partial.hasPrevious, false);
+const tokenHint = () => env.cards.tokens.querySelector('i').textContent;
+assert.equal(tokenHint().includes(shareConfig.vsPrevious), false);
+const complete = api.applyBounds({from: '2026-10-14', to: '2026-10-20'});
+assert.equal(complete.hasPrevious, true);
+assert.equal(tokenHint().includes(shareConfig.vsPrevious), true);
+"""
+    path = tmp_path / "previous-token-period.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+@pytest.mark.parametrize(
+    ("shortcut", "masked", "start_date", "end_date", "tokens"),
+    [
+        (None, False, "2026-10-08", "2026-10-14", 200),
+        ("all", False, "2026-10-01", "2026-10-31", 300),
+        ("last7", False, "2026-10-25", "2026-10-31", 0),
+        (None, True, "2026-10-08", "2026-10-14", 200),
+    ],
+)
+def test_exported_html_reopens_at_range_used_in_filename(
+    tmp_path: Path, shortcut: str | None, masked: bool, start_date: str, end_date: str, tokens: int
+) -> None:
+    prefix = NODE_HARNESS.split("const cube = {", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    start = REPORT_JS_TEMPLATE.index("function buildShareFilename(")
+    end = REPORT_JS_TEMPLATE.index("\nlet snakeTimer", start)
+    share_js = REPORT_JS_TEMPLATE[start:end]
+    start = REPORT_JS_TEMPLATE.index("async function withShareableReport(")
+    end = REPORT_JS_TEMPLATE.index("\nasync function downloadCsv(", start)
+    share_js += REPORT_JS_TEMPLATE[start:end]
+    expected = json.dumps([shortcut, masked, start_date, end_date, tokens])
+    script += r"""
+const [shortcut, masked, from, to, tokens] = __EXPECTED__;
+const cube = {
+  today: '2026-10-31',
+  dates: ['2026-10-01', '2026-10-07', '2026-10-14'],
+  agents: [{id: 'codex', name: 'Codex'}],
+  models: [{name: 'priced', cost_known: true}],
+  projects: ['demo'],
+  rows: [[1, 0, 0, 0, 100, 0, 0, 0, 1, 1], [2, 0, 0, 0, 200, 0, 0, 0, 2, 1]],
+};
+const report = run(makeEnvironment(cube, {}, false, [], true));
+assert.equal(report.period.textContent, '2026-10-01 -> 2026-10-31');
+if (shortcut) {
+  report.shortcutButtons.find((button) => button.dataset.range === shortcut).fire('click');
+} else {
+  report.fromInput.value = from;
+  report.toInput.value = to;
+  report.toInput.fire('change');
+}
+assert.equal(report.cards.tokens.querySelector('b').textContent, `≈ ${tokens}`);
+
+function documentElement(body) {
+  return {
+    cloneNode: () => documentElement({dataset: {...body.dataset}}),
+    querySelector: (selector) => selector === 'body' ? body : null,
+    get outerHTML() {
+      const attrs = Object.entries(body.dataset).map(([key, value]) =>
+        `data-${key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}="${value}"`
+      );
+      return `<html><body ${attrs.join(' ')}></body></html>`;
+    },
+  };
+}
+document.documentElement = documentElement(document.body);
+const reportRoot = new Element('div');
+function closeShareModal() {}
+function stopSnakeAndRestore() {}
+let download;
+function downloadBlob(blob, filename) { download = {blob, filename}; }
+
+(async () => {
+  if (masked) {
+    // Stub the shareable DOM after masking. The filter's state is still live.
+    document.querySelector = () => null;
+    document.querySelectorAll = () => [];
+  }
+  await eval(__SHARE_JS__ + '\ndownloadHtml(masked);');
+  assert.equal(download.filename, `usage-report-${from}_${to}.html`);
+  assert.deepEqual(document.body.dataset, {});
+  const html = await download.blob.text();
+  const reopened = makeEnvironment(cube, {}, false, [], true);
+  const note = {hidden: true};
+  const query = document.querySelector;
+  document.querySelector = (selector) => {
+    if (masked && selector === '#usage-cube-data') return null;
+    if (selector === '[data-history-note]') return note;
+    return query(selector);
+  };
+  for (const [, key, value] of html.matchAll(/data-([a-z-]+)="([^"]*)"/g)) {
+    const property = key.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+    document.body.dataset[property] = value;
+  }
+  run(reopened);
+  assert.equal(reopened.fromInput.value, from);
+  assert.equal(reopened.toInput.value, to);
+  if (!masked) {
+    assert.equal(reopened.period.textContent, `${from} -> ${to}`);
+    assert.equal(reopened.cards.tokens.querySelector('b').textContent, `≈ ${tokens}`);
+    assert.deepEqual(
+      reopened.shortcutButtons.filter((button) => button.getAttribute('aria-pressed') === 'true')
+        .map((button) => button.dataset.range),
+      shortcut ? [shortcut] : [],
+    );
+    assert.equal(note.hidden, shortcut !== 'all');
+  }
+})();
+""".replace("__SHARE_JS__", json.dumps(share_js)).replace("__EXPECTED__", expected)
+    path = tmp_path / "exported-report-range.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_csv_distinguishes_unpriced_projects_from_zero_cost(tmp_path: Path) -> None:
+    prefix = NODE_HARNESS.split("const cube = {", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += r"""
+const cube = {
+  dates: ['2026-10-01'],
+  agents: [{id: 'codex', name: 'Codex'}],
+  models: [{name: 'unpriced', cost_known: false}, {name: 'free', cost_known: true}],
+  projects: ['demo', 'sample'],
+  rows: [[0, 0, 0, 0, 100, 0, 0, 0, 0, 1], [0, 0, 1, 1, 100, 0, 0, 0, 0, 1]],
+};
+run(makeEnvironment(cube));
+for (const masked of [false, true]) {
+  const projects = window.usageReportFilter.buildCsv(masked).split('\r\n').slice(1, 3);
+  assert.deepEqual(projects, [
+    `project,${masked ? 'Project 1' : 'demo'},50.0,100,—`,
+    `project,${masked ? 'Project 2' : 'sample'},50.0,100,0.00`,
+  ]);
+}
+"""
+    path = tmp_path / "csv-project-prices.cjs"
+    path.write_text(script, encoding="utf-8")
+    subprocess.run([NODE or "node", str(path)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is unavailable")
+def test_csv_excludes_unattributed_from_top_ten_and_appends_it_last(tmp_path: Path) -> None:
+    import csv as csv_module
+
+    from ui import html_report
+
+    config = json.loads(html_report._share_config_json("en", interactive=True))
+    cube = {
+        "dates": ["2026-08-01", "2026-08-02"],
+        "agents": [
+            {"id": "unknown", "name": "unknown"},
+            {"id": "codex", "name": "Codex"},
+        ],
+        "models": [
+            {"name": "unknown", "cost_known": False},
+            {"name": "gpt-6-sol", "cost_known": True},
+        ],
+        "projects": ["unknown", *[f"project-{i:02d}" for i in range(1, 12)]],
+        "rows": [
+            [0, 0, 0, 0, 500, 0, 0, 0, 0.0, 0, 1],
+            *[[1, 1, 1, i, 200 - i * 10, 0, 0, 0, 1.0, 1] for i in range(1, 12)],
+        ],
+    }
+    prefix = NODE_HARNESS.split("const cube = {", 1)[0]
+    script = prefix.replace("__REPORT_DAILY_CHART_JS__", json.dumps(REPORT_DAILY_CHART_JS)).replace(
+        "__REPORT_FILTER_JS__", json.dumps(REPORT_FILTER_JS)
+    )
+    script += "\nconst cube = " + json.dumps(cube) + ";\n"
+    script += "const env = makeEnvironment(cube);\n"
+    script += "Object.assign(shareConfig, " + json.dumps(config) + ");\nrun(env);\n"
+    script += "console.log(window.usageReportFilter.buildCsv(false));\n"
+    script += "console.log('---MASKED---');\n"
+    script += "console.log(window.usageReportFilter.buildCsv(true));\n"
+
+    path = tmp_path / "csv-top10.cjs"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [NODE or "node", str(path)], check=True, capture_output=True, text=True, encoding="utf-8"
+    )
+    plain_text, masked_text = result.stdout.split("---MASKED---\n", 1)
+    plain_projects = [
+        row for row in csv_module.DictReader(plain_text.splitlines()) if row["type"] == "project"
+    ]
+    assert [row["name"] for row in plain_projects] == [
+        *[f"project-{i:02d}" for i in range(1, 11)],
+        "Old records (totals only)",
+    ]
+    assert plain_projects[-1]["cost_usd"] == "—"
+    masked_projects = [
+        row for row in csv_module.DictReader(masked_text.splitlines()) if row["type"] == "project"
+    ]
+    assert [row["name"] for row in masked_projects] == [f"Project {i}" for i in range(1, 12)]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,7 +59,14 @@ def test_state_payload_includes_agy_card_data(monkeypatch: pytest.MonkeyPatch) -
     assert payload["cardOrder"] == ["claude", "codex", "agy", "grok", "muse"]
     assert payload["projectsYesterday"] == []
     footer = cast(dict[str, object], payload["footer"])
-    assert footer["yesterday"] == {"tokensText": "0", "costText": "$0.00"}
+    assert footer["totalsReady"] is False
+    assert footer["serviceKnownCards"] == []
+    assert footer["yesterday"] == {
+        "tokensText": "0 tokens",
+        "tokensCount": "0",
+        "tokensUnit": "tokens",
+        "costText": "$0.00",
+    }
     assert payload["agy"] == {
         "session": {
             "percent": 25.0,
@@ -66,7 +74,10 @@ def test_state_payload_includes_agy_card_data(monkeypatch: pytest.MonkeyPatch) -
             "percentTextCompact": "25%",
             "resetText": "Resets in 1h 0m",
             "resetTextCompact": "Resets in 1h 0m",
+            "resetsAt": 1_767_229_200.0,
             "warning": False,
+            "emptyText": None,
+            "emptyAt": None,
             "available": True,
             "title": "Session",
         },
@@ -76,7 +87,10 @@ def test_state_payload_includes_agy_card_data(monkeypatch: pytest.MonkeyPatch) -
             "percentTextCompact": "50%",
             "resetText": "Resets in 1d 0h",
             "resetTextCompact": "Resets in 1d 0h",
+            "resetsAt": 1_767_312_000.0,
             "warning": False,
+            "emptyText": None,
+            "emptyAt": None,
             "available": True,
             "title": "Weekly",
         },
@@ -121,10 +135,30 @@ def test_state_payload_includes_available_grok_card_data() -> None:
         "percentTextCompact",
         "resetText",
         "resetTextCompact",
+        "resetsAt",
         "warning",
+        "emptyText",
+        "emptyAt",
         "available",
         "title",
     }
+
+
+def test_state_payload_names_the_cards_behind_service_alerts() -> None:
+    state = menubar._empty_state("en")
+    state.service_alerts = ("Codex: Major outage",)
+    state.service_alert_cards = ("codex",)
+    state.service_known_cards = ("claude", "codex")
+    state.service_operational_cards = ("claude",)
+    state.totals_ready = True
+
+    footer = cast(dict[str, object], _state_payload(state)["footer"])
+
+    assert footer["serviceAlerts"] == ["Codex: Major outage"]
+    assert footer["serviceAlertCards"] == ["codex"]
+    assert footer["serviceKnownCards"] == ["claude", "codex"]
+    assert footer["serviceOperationalCards"] == ["claude"]
+    assert footer["totalsReady"] is True
 
 
 def test_row_payload_uses_full_reset_text_without_warning() -> None:
@@ -134,6 +168,68 @@ def test_row_payload_uses_full_reset_text_without_warning() -> None:
 
     assert state.claude_session.reset_text_compact == ""
     assert payload["resetTextCompact"] == payload["resetText"]
+    assert payload["emptyText"] is None
+    assert payload["emptyAt"] is None
+
+
+def test_row_payload_includes_expected_time_to_empty_with_warning() -> None:
+    row = menubar._quota_row(
+        "Session", 82.0, 4_000.0, 1_000.0, menubar.CLAUDE_COLOR, forecast_seconds=18 * 60
+    )
+
+    payload = _row_payload(row)
+
+    assert payload["warning"] is True
+    assert payload["emptyText"] == "18m"
+    assert payload["emptyAt"] == 1800
+
+
+def test_row_payload_rounds_empty_at_to_deduplicate_minor_forecast_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from menubar import state as menubar_state
+    from panels.payload import _new_state_payload
+
+    before = _row_payload(
+        menubar_state._quota_row(
+            "Weekly",
+            80.0,
+            300_000.0,
+            1_000.0,
+            menubar_state.CLAUDE_COLOR,
+            forecast_seconds=20_000.0,
+            window_seconds=7 * 86_400,
+        )
+    )
+    after = _row_payload(
+        menubar_state._quota_row(
+            "Weekly",
+            80.0,
+            300_000.0,
+            1_060.0,
+            menubar_state.CLAUDE_COLOR,
+            forecast_seconds=20_000.0,
+            window_seconds=7 * 86_400,
+        )
+    )
+
+    assert before["emptyAt"] == after["emptyAt"] == 77_400
+    view = SimpleNamespace(_last_injected_payload=None)
+    assert _new_state_payload(view, before) is not None
+    assert _new_state_payload(view, after) is None
+
+    monkeypatch.setattr("panels.payload.time.time", lambda: 1_000.0)
+    fallback_row = menubar_state.QuotaRowState(
+        title="Session",
+        percent=82.0,
+        percent_text="82% used",
+        reset_text="warn",
+        color=menubar_state.CLAUDE_COLOR,
+        warning=True,
+        empty_text="18m",
+        empty_seconds=18 * 60,
+    )
+    assert _row_payload(fallback_row)["emptyAt"] == 1_800
 
 
 def test_state_payload_includes_stale_grok_card_data() -> None:
@@ -352,3 +448,65 @@ def test_bridge_switch_updates_argon_weekly_only(
         )
         assert state.agy_weekly_only is expected
         assert cast(dict[str, object], _state_payload(state)["agy"])["weeklyOnly"] is expected
+
+
+@pytest.mark.parametrize(
+    ("tokens", "count"),
+    [
+        (999, "999"),
+        (567_641, "567,641"),
+        (1_234_567_890, "1,234,567,890"),
+    ],
+)
+def test_panel_tokens_keep_full_count_with_separate_unit(tokens: int, count: str) -> None:
+    from panels.payload import _token_fields
+
+    assert _token_fields(tokens, "en") == {
+        "tokensText": f"{count} tokens",
+        "tokensCount": count,
+        "tokensUnit": "tokens",
+    }
+
+
+def test_bridge_hands_share_pal_card_to_the_share_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    import panels.web_panel as web_panel
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(web_panel, "share_pal_card", lambda view, message: calls.append(message))
+    bridge = UsageScriptBridge.alloc().init()
+
+    bridge.userContentController_didReceiveScriptMessage_(
+        None,
+        SimpleNamespace(body=lambda: '{"action":"share_pal_card","target":"copy","name":"zapi"}'),
+    )
+
+    assert calls == [{"action": "share_pal_card", "target": "copy", "name": "zapi"}]
+
+
+@pytest.mark.parametrize("success", [True, False, None])
+def test_bridge_tells_the_page_whether_saving_succeeded(
+    monkeypatch: pytest.MonkeyPatch, success: bool | None
+) -> None:
+    import panels.web_panel as web_panel
+
+    def share(_view: object, _message: object) -> bool:
+        if success is None:
+            raise FileNotFoundError("Downloads")
+        return success
+
+    monkeypatch.setattr(web_panel, "share_pal_card", share)
+    scripts: list[str] = []
+    view = SimpleNamespace(
+        evaluateJavaScript_completionHandler_=lambda script, callback: scripts.append(script)
+    )
+    bridge = UsageScriptBridge.alloc().initWithDelegate_webView_(None, view)
+    bridge.userContentController_didReceiveScriptMessage_(
+        None,
+        SimpleNamespace(body=lambda: '{"action":"share_pal_card","target":"save","requestId":42}'),
+    )
+    assert len(scripts) == 1
+    assert scripts[0].startswith("window.usageShareCardResult?.(")
+    assert json.loads(scripts[0].split("(", 1)[1][:-1]) == {
+        "requestId": 42,
+        "success": success is True,
+    }

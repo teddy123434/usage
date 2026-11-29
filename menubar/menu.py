@@ -81,7 +81,7 @@ def build_switch_menu(app: _SwitchMenuApp, sender: Any) -> None:
     from menubar.app import _session_resume_enabled, _terse_mode_enabled
 
     menu = NSMenu.alloc().initWithTitle_(_t(app.language, "switch_panel"))
-    menu.addItem_(build_menu_item(app.language, "panel_ai_daily", "toggleAiDaily:", target=app))
+    menu.addItem_(build_menu_item(app.language, "panel_blog", "openBlog:", target=app))
     menu.addItem_(NSMenuItem.separatorItem())
     # Panel themes live in a submenu so the menu stays short — one "面板主題 ▸"
     # row that expands on demand instead of fourteen inline rows.
@@ -256,6 +256,8 @@ def build_switch_menu(app: _SwitchMenuApp, sender: Any) -> None:
     )
     claude_parent.setSubmenu_(claude_submenu)
     menu.addItem_(claude_parent)
+    menu.addItem_(NSMenuItem.separatorItem())
+    menu.addItem_(build_menu_item(app.language, "report_issue", "reportIssue:", target=app))
     app._switch_menu_action_taken = False
     menu.popUpMenuPositioningItem_atLocation_inView_(None, NSMakePoint(0, 0), sender)
     # Dismissing the menu without picking anything used to close the panel:
